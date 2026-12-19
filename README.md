@@ -1,0 +1,104 @@
+# markdown-table-widget
+
+Display GitHub Flavored Markdown (GFM) pipe tables as responsive, pixel-aligned widgets inside standard Emacs Markdown buffers (`markdown-ts-mode`, `markdown-mode`, `gfm-mode`, etc.) — with **zero external package dependencies**.
+
+Modeled after [org-table-widget](https://github.com/yibie/org-table-widget) by Yibie, built specifically for Markdown with a self-contained layout engine and clean composability with [markdown-ts-appear](https://github.com/Thysrael/markdown-ts-appear).
+
+## Features
+
+- **Pixel-Aligned Columns**: Measures cell content in actual pixels (respecting `face-remapping-alist`, `text-scale-mode`, proportional fonts, CJK, emoji, inline code, and inline overlays/SVGs) and snaps every vertical border to exact pixel coordinates via `(space :align-to (PX))`.
+- **Responsive Wrapping**: Water-filling column width allocation keeps short columns unwrapped while wrapping long descriptions at word, hyphen/slash, and CJK boundaries (with kinsoku punctuation handling). Automatically re-lays out on window resize and text scaling.
+- **Non-Destructive Overlays**: Buffer text is never modified. Tables are projected via `invisible` + `before-string` overlays, keeping raw Markdown intact for editing, version control, and export.
+- **Row-by-Row Navigation & Seamless Editing**: Move point row-by-row through the widget (skipping the `|---|---|` delimiter row). Press `e` (`markdown-table-widget-edit`) on any row to reveal the raw Markdown source for standard editing; moving point out of the table re-renders it automatically.
+- **Sticky Headers**: Keeps a scrolled-off table's header aligned in `header-line-format` while scrolling through tall tables, cleanly preserving and restoring any pre-existing `header-line-format`.
+- **Tree-sitter + Fallback Parser**: Uses Emacs's `markdown` tree-sitter parser (`pipe_table`) when available in `markdown-ts-mode`, with a linear-time GFM line scanner fallback for `markdown-mode` and non-tree-sitter buffers (zero regex backtracking).
+- **Composable with `markdown-ts-appear`**: Preserves cell-scoped overlays and text properties (inline delimiter hiding, math SVG previews, links), while optionally fontifying inline Markdown inside unfontified `markdown-ts-mode` table cells using `markdown-inline`.
+- **`isearch` Support**: Incrementally reveals matching rows during `C-s`/`C-r` searches and restores overlays when moving past.
+
+## Requirements
+
+- Emacs 29.1 or higher (Emacs 31.1+ for built-in `markdown-ts-mode`).
+- No external Lisp dependencies.
+
+## Installation
+
+### Local / Manual
+
+```elisp
+(add-to-list 'load-path "/path/to/markdown-table-widget")
+(require 'markdown-table-widget)
+
+(add-hook 'markdown-ts-mode-hook #'markdown-table-widget-mode)
+;; Or for `markdown-mode' / `gfm-mode':
+;; (add-hook 'markdown-mode-hook #'markdown-table-widget-mode)
+```
+
+### `use-package`
+
+```elisp
+(use-package markdown-table-widget
+  :load-path "/path/to/markdown-table-widget"
+  :hook ((markdown-ts-mode . markdown-table-widget-mode)
+         ;; (markdown-mode . markdown-table-widget-mode)
+         ))
+```
+
+### Composing with `markdown-ts-appear`
+
+When using `markdown-table-widget` alongside `markdown-ts-appear` in `markdown-ts-mode`, disable `markdown-ts-appear`'s own table rendering so `markdown-table-widget` owns tables while `markdown-ts-appear` continues handling inline markup, headings, and math previews:
+
+```elisp
+(setq markdown-ts-appear-table-style 'raw)
+(add-hook 'markdown-ts-mode-hook #'markdown-ts-appear-mode)
+(add-hook 'markdown-ts-mode-hook #'markdown-table-widget-mode)
+```
+
+## Usage & Keybindings
+
+When point is on any rendered table row:
+
+| Key | Command | Description |
+| --- | --- | --- |
+| `e` | `markdown-table-widget-edit` | Reveal the raw Markdown table source for editing; moving point out re-renders the widget. |
+
+Additional interactive commands:
+
+- `M-x markdown-table-widget-mode` — Toggle the minor mode in the current buffer.
+- `M-x markdown-table-widget-toggle` — Toggle the table at point between widget and raw source.
+- `M-x markdown-table-widget-refresh` — Clear and re-lay out all table widgets in the current buffer.
+
+## Customization
+
+Run `M-x customize-group RET markdown-table-widget RET` to configure:
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `markdown-table-widget-use-unicode-borders` | `t` | Use Unicode box-drawing borders (`┌─┬─┐`); `nil` uses ASCII (`+-+`). |
+| `markdown-table-widget-enable-in-terminal` | `nil` | Enable widget rendering on non-graphical (terminal) frames. |
+| `markdown-table-widget-zebra-stripe` | `t` | Alternate data-row backgrounds with `markdown-table-widget-zebra`. |
+| `markdown-table-widget-row-separator` | `nil` | Draw a horizontal border line between every data row. |
+| `markdown-table-widget-wrap-columns` | `t` | Wrap cell content to fit the available window width. |
+| `markdown-table-widget-max-width-fraction` | `1.0` | Fraction of window body width available to each table. |
+| `markdown-table-widget-cell-padding` | `1` | Horizontal padding (in space widths) on each side of a cell. |
+| `markdown-table-widget-relayout-delay` | `0.15` | Idle seconds before re-laying out after resize (`<= 0` for immediate). |
+| `markdown-table-widget-reveal-on-point` | `nil` | Auto-reveal raw source whenever point enters a table. |
+| `markdown-table-widget-sticky-header` | `t` | Show scrolled-off table headers in `header-line-format`. |
+| `markdown-table-widget-unescape-pipes` | `t` | Display GFM escaped pipes (`\|`) as literal `\|` in widgets. |
+| `markdown-table-widget-render-br` | `t` | Break GFM `<br>` / `<br/>` / `<br />` tags outside code spans into multi-line cells. |
+| `markdown-table-widget-fontify-inline` | `t` | Fontify inline Markdown in unfontified cells via `markdown-inline`. |
+| `markdown-table-widget-cell-properties` | `'(face ...)` | Text/overlay properties copied from buffer cells into widgets. |
+
+### Faces
+
+- `markdown-table-widget-header` — Header row styling (inherits from `bold`).
+- `markdown-table-widget-border` — Borders and horizontal rules (inherits from `shadow` and `fixed-pitch`).
+- `markdown-table-widget-zebra` — Alternating data-row background shading.
+
+## Development & Testing
+
+```sh
+make compile   # Strict byte-compilation (warnings as errors)
+make test      # Run the ERT test suite
+make checkdoc  # Check Emacs Lisp docstring style
+make clean     # Remove compiled .elc files
+```
