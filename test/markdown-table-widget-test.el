@@ -387,6 +387,7 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
                    [left center right]
                    "" "" opts))
              (lines (append (split-string (markdown-table-widget-rendered-header-string res) "\n")
+                            (list (markdown-table-widget-rendered-separator-string res))
                             (cl-mapcan (lambda (r) (split-string r "\n"))
                                        (markdown-table-widget-rendered-row-strings res))))
              (expected-w (string-width (car lines))))
@@ -511,6 +512,7 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
            (sticky (markdown-table-widget-rendered-sticky-header res)))
       ;; Every visual line preserves the `> ' blockquote prefix!
       (dolist (ln (append (split-string (markdown-table-widget-rendered-header-string res) "\n")
+                          (list (markdown-table-widget-rendered-separator-string res))
                           (split-string row0 "\n")))
         (should (string-prefix-p "> " ln)))
       ;; Graphical data rows use `(space :align-to (...))' display specs.
@@ -557,10 +559,10 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
         (should (equal (buffer-string) src))
         (should-not (buffer-modified-p))
         (should (= (length markdown-table-widget--tables) 1))
-        ;; 1 header+delim row overlay + 2 data row overlays = 3 row overlays.
+        ;; 1 header + 1 separator + 2 data row overlays = 4 row overlays.
         (should (= (length (markdown-table-widget--table-row-ovs
                             (car markdown-table-widget--tables)))
-                   3))
+                   4))
         (should (memq 'markdown-table-widget buffer-invisibility-spec))
         ;; Disable mode: complete teardown.
         (markdown-table-widget-mode -1)
@@ -582,7 +584,7 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
       (markdown-table-widget-mode -1))))
 
 (ert-deftest mtw-test-navigation-and-keymap-boundaries ()
-  "Row-by-row `next-line' skips delimiter row, and `e' is bound only inside table."
+  "Row-by-row `next-line' lands on separator row too, and `e' is bound only inside table."
   (mtw-test--with-buffer
       "Before\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\nAfter\n"
       #'text-mode
@@ -595,12 +597,15 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
     (call-interactively #'next-line)
     (should (= (line-number-at-pos) 2))
     (should (eq (key-binding (kbd "e")) #'markdown-table-widget-edit))
-    ;; Also check at eol of delimiter line (where Emacs invisible adjustment can land!).
+    ;; Step onto Separator line (line 3, matching `org-table-widget').
+    (call-interactively #'next-line)
+    (should (= (line-number-at-pos) 3))
+    (should (eq (key-binding (kbd "e")) #'markdown-table-widget-edit))
+    ;; Also check at eol of delimiter line.
     (save-excursion
-      (forward-line 1)
       (end-of-line)
       (should (eq (key-binding (kbd "e")) #'markdown-table-widget-edit)))
-    ;; Step to Data row 1 (line 4, skipping delimiter line 3!).
+    ;; Step to Data row 1 (line 4).
     (call-interactively #'next-line)
     (should (= (line-number-at-pos) 4))
     (should (eq (key-binding (kbd "e")) #'markdown-table-widget-edit))
@@ -682,7 +687,7 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
       (should (null markdown-table-widget--revealed-table))
       (should (= (length (markdown-table-widget--table-row-ovs
                           (car markdown-table-widget--tables)))
-                 2))
+                 3))
       ;; Move point into table -> auto-reveals!
       (forward-line 1)
       (markdown-table-widget--post-command)
@@ -730,7 +735,7 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
       #'text-mode
     (markdown-table-widget-mode 1)
     (let* ((tbl (car markdown-table-widget--tables))
-           (data-ov (cadr (markdown-table-widget--table-row-ovs tbl)))
+           (data-ov (nth 2 (markdown-table-widget--table-row-ovs tbl)))
            (orig-before (overlay-get data-ov 'before-string)))
       (should (eq (overlay-get data-ov 'invisible) 'markdown-table-widget))
       ;; Temporary open exposes text.
@@ -887,7 +892,7 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
       #'markdown-ts-mode
     (markdown-table-widget-mode 1)
     (let* ((tbl (car markdown-table-widget--tables))
-           (data-ov (cadr (markdown-table-widget--table-row-ovs tbl)))
+           (data-ov (nth 2 (markdown-table-widget--table-row-ovs tbl)))
            (bstr (overlay-get data-ov 'before-string))
            (idx (string-search "Emacs" bstr)))
       (should idx)
@@ -1245,6 +1250,7 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
                  ["A" "B" "C" "D"] (list ["1" "2" "这是一个「测试」" "4"])
                  [left left left left] "" "" opts))
            (lines (append (split-string (markdown-table-widget-rendered-header-string res) "\n")
+                          (list (markdown-table-widget-rendered-separator-string res))
                           (cl-mapcan (lambda (r) (split-string r "\n"))
                                      (markdown-table-widget-rendered-row-strings res))))
            (w (string-width (car lines))))
@@ -1420,10 +1426,10 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
     (markdown-table-widget-mode 1)
     (let* ((tbl (car markdown-table-widget--tables))
            (ovs (markdown-table-widget--table-row-ovs tbl))
-           (r1 (overlay-get (nth 1 ovs) 'before-string))
-           (r2 (overlay-get (nth 2 ovs) 'before-string))
-           (r3 (overlay-get (nth 3 ovs) 'before-string))
-           (r4 (overlay-get (nth 4 ovs) 'before-string)))
+           (r1 (overlay-get (nth 2 ovs) 'before-string))
+           (r2 (overlay-get (nth 3 ovs) 'before-string))
+           (r3 (overlay-get (nth 4 ovs) 'before-string))
+           (r4 (overlay-get (nth 5 ovs) 'before-string)))
       ;; Unclosed delimiters MUST NOT style across cell boundaries.
       (should-not (memq 'markdown-ts-bold
                         (ensure-list (get-text-property
@@ -1534,10 +1540,10 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
              (ovs (markdown-table-widget--table-row-ovs tbl))
              (all-lines (mtw-test--all-overlay-lines))
              (expected-w (string-width (car all-lines)))
-             (r0 (split-string (overlay-get (nth 1 ovs) 'before-string) "\n"))
-             (r1 (split-string (overlay-get (nth 2 ovs) 'before-string) "\n"))
-             (r2 (split-string (overlay-get (nth 3 ovs) 'before-string) "\n"))
-             (r3 (split-string (overlay-get (nth 4 ovs) 'before-string) "\n"))
+             (r0 (split-string (overlay-get (nth 2 ovs) 'before-string) "\n"))
+             (r1 (split-string (overlay-get (nth 3 ovs) 'before-string) "\n"))
+             (r2 (split-string (overlay-get (nth 4 ovs) 'before-string) "\n"))
+             (r3 (split-string (overlay-get (nth 5 ovs) 'before-string) "\n"))
              (sticky (markdown-table-widget--table-sticky-header tbl)))
         ;; Every rendered line has exact uniform visual width.
         (dolist (ln all-lines)
@@ -2025,7 +2031,7 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
         (markdown-table-widget-mode -1)))))
 
 (ert-deftest mtw-test-vertical-navigation-left-cursor-and-no-trapping ()
-  "Vertical motion pins cursor to left edge and never gets trapped from below."
+  "Vertical motion lands on separator, pins cursor left, and never gets trapped."
   (mtw-test--with-buffer
       (concat "Above\n"
               "| A | B |\n"
@@ -2039,11 +2045,13 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
            (ovs (markdown-table-widget--table-row-ovs tbl))
            (h-beg (overlay-start (nth 0 ovs)))
            (h-end (overlay-end (nth 0 ovs)))
-           (r1-beg (overlay-start (nth 1 ovs)))
-           (r2-beg (overlay-start (nth 2 ovs)))
-           (r2-end (overlay-end (nth 2 ovs)))
+           (sep-beg (overlay-start (nth 1 ovs)))
+           (r1-beg (overlay-start (nth 2 ovs)))
+           (r2-beg (overlay-start (nth 3 ovs)))
+           (r2-end (overlay-end (nth 3 ovs)))
            (below-beg (1+ r2-end)))
-      ;; Every rendered row overlay pins visual cursor to index 0 (left edge).
+      (should (= (length ovs) 4))
+      ;; Every rendered row overlay (including separator) pins cursor to col 0.
       (dolist (ov ovs)
         (let ((bs (overlay-get ov 'before-string)))
           (should (stringp bs))
@@ -2054,19 +2062,31 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
                   #'markdown-table-widget-previous-line))
       (should (eq (key-binding [remap next-line])
                   #'markdown-table-widget-next-line))
-      ;; Stepping UP from row 2 -> row 1 -> header -> Above.
+      ;; Stepping UP from row 2 -> row 1 -> separator -> header -> Above.
       (markdown-table-widget-previous-line 1)
       (should (= (point) r1-beg))
+      (markdown-table-widget-previous-line 1)
+      (should (= (point) sep-beg))
       (markdown-table-widget-previous-line 1)
       (should (= (point) h-beg))
       (markdown-table-widget-previous-line 1)
       (should (= (point) (point-min)))
       ;; Stepping DOWN with prefix arg from header -> row 2 -> Below.
       (goto-char h-beg)
-      (markdown-table-widget-next-line 2)
+      (markdown-table-widget-next-line 3)
       (should (= (point) r2-beg))
       (markdown-table-widget-next-line 1)
       (should (= (point) below-beg))
+      ;; Pressing `e' while on the separator lands directly on `|---|---|'.
+      (goto-char sep-beg)
+      (markdown-table-widget-edit)
+      (should (= (point) sep-beg))
+      (should (= (line-number-at-pos) 3))
+      ;; Leave table to re-render and continue motion checks.
+      (goto-char below-beg)
+      (markdown-table-widget--post-command)
+      (setq tbl (car markdown-table-widget--tables)
+            ovs (markdown-table-widget--table-row-ovs tbl))
       ;; Simulate entering from Below and landing at rightmost `r2-end'
       ;; (as `line-move-visual' does on multi-line `before-string' overlays):
       ;; `post-command' must snap cursor to `r2-beg' (left edge).
@@ -2088,14 +2108,14 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
       (goto-char h-end)
       (let ((this-command 'evil-next-line))
         (markdown-table-widget--post-command))
-      (should (= (point) r1-beg))
+      (should (= (point) sep-beg))
       ;; Horizontal motion (`forward-char') is NOT hijacked back to row-bol.
       (goto-char r1-beg)
       (markdown-table-widget--pre-command)
-      (goto-char (overlay-end (nth 1 ovs)))
+      (goto-char (overlay-end (nth 2 ovs)))
       (let ((this-command 'forward-char))
         (markdown-table-widget--post-command))
-      (should (= (point) (overlay-end (nth 1 ovs)))))
+      (should (= (point) (overlay-end (nth 2 ovs)))))
     (markdown-table-widget-mode -1))
   ;; EOF table without trailing newline and table at `point-min'.
   (mtw-test--with-buffer "| A | B |\n|---|---|\n| 1 | 2 |" #'text-mode
@@ -2103,11 +2123,14 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
     (let* ((tbl (car markdown-table-widget--tables))
            (ovs (markdown-table-widget--table-row-ovs tbl))
            (h-beg (overlay-start (nth 0 ovs)))
-           (r1-beg (overlay-start (nth 1 ovs))))
+           (sep-beg (overlay-start (nth 1 ovs)))
+           (r1-beg (overlay-start (nth 2 ovs))))
       (goto-char h-beg)
       (should-error (markdown-table-widget-previous-line 1)
                     :type 'beginning-of-buffer)
       (should (= (point) h-beg))
+      (markdown-table-widget-next-line 1)
+      (should (= (point) sep-beg))
       (markdown-table-widget-next-line 1)
       (should (= (point) r1-beg))
       (should-error (markdown-table-widget-next-line 1)

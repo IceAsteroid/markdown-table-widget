@@ -65,6 +65,7 @@
   "A single parsed row from a Markdown pipe table."
   (bol 0 :type integer)
   (eol 0 :type integer)
+  (delim-bol nil) ; For header rows: line-beginning-position of the delimiter row.
   (delim-eol nil) ; For header rows: line-end-position of the delimiter row.
   (prefix-beg 0 :type integer)
   (prefix-end 0 :type integer)
@@ -590,6 +591,7 @@ after any leading prefix (useful for tree-sitter `pipe_table' nodes)."
               (markdown-table-widget-parsed-row--create
                :bol header-bol
                :eol header-eol
+               :delim-bol delim-bol
                :delim-eol delim-eol
                :prefix-beg header-bol
                :prefix-end h-pref-end

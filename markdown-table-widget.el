@@ -213,8 +213,7 @@ without a trailing newline; this filter closes that boundary cleanly."
   "Runtime state for a managed table in a buffer."
   start-marker        ; Marker at bol of header row (insertion-type nil).
   end-marker          ; Marker at eol of last row (insertion-type t).
-  header-end-marker   ; Marker at eol of delimiter row.
-  last-row-bol-marker ; Marker at bol of final data row (or header bol).
+  last-row-bol-marker ; Marker at bol of final data row (or delimiter bol).
   keymap-ov           ; Table-wide keymap overlay.
   row-ovs             ; List of per-row display overlays.
   sticky-header       ; Default single-line sticky header string.
@@ -347,13 +346,11 @@ Optional WINDOW specifies the window used to measure line-number width."
   (markdown-table-widget--delete-table-overlays tbl)
   (dolist (m (list (markdown-table-widget--table-start-marker tbl)
                    (markdown-table-widget--table-end-marker tbl)
-                   (markdown-table-widget--table-header-end-marker tbl)
                    (markdown-table-widget--table-last-row-bol-marker tbl)))
     (when (markerp m)
       (set-marker m nil)))
   (setf (markdown-table-widget--table-start-marker tbl) nil
         (markdown-table-widget--table-end-marker tbl) nil
-        (markdown-table-widget--table-header-end-marker tbl) nil
         (markdown-table-widget--table-last-row-bol-marker tbl) nil
         (markdown-table-widget--table-sticky-data tbl) nil)
   (when (eq markdown-table-widget--revealed-table tbl)
@@ -467,18 +464,17 @@ in revealed state."
          (end (markdown-table-widget-parsed-table-end parsed))
          (header (markdown-table-widget-parsed-table-header parsed))
          (rows (markdown-table-widget-parsed-table-rows parsed))
+         (delim-bol (markdown-table-widget-parsed-row-delim-bol header))
          (delim-eol (markdown-table-widget-parsed-row-delim-eol header))
          (last-row-bol (if rows
                            (markdown-table-widget-parsed-row-bol (car (last rows)))
-                         start))
+                         delim-bol))
          (s-mark (copy-marker start nil))
          (e-mark (copy-marker end t))
-         (h-mark (copy-marker delim-eol nil))
          (l-mark (copy-marker last-row-bol nil))
          (tbl (markdown-table-widget--table-create
                :start-marker s-mark
                :end-marker e-mark
-               :header-end-marker h-mark
                :last-row-bol-marker l-mark
                :has-data-rows-p (and rows t)
                :revealed-p (and revealed-only t))))
@@ -527,11 +523,18 @@ in revealed state."
         (overlay-put kov 'keymap markdown-table-widget-map)
         (overlay-put kov 'evaporate t)
         (overlay-put kov 'priority markdown-table-widget--overlay-priority)
-        ;; Header + delimiter combined row overlay.
+        ;; Header row overlay.
         (push (markdown-table-widget--make-row-overlay
                (markdown-table-widget-parsed-row-bol header)
-               delim-eol
+               (markdown-table-widget-parsed-row-eol header)
                (markdown-table-widget-rendered-header-string rendered)
+               tbl)
+              row-ovs)
+        ;; Delimiter / separator row overlay (1-to-1 with the source line).
+        (push (markdown-table-widget--make-row-overlay
+               delim-bol
+               delim-eol
+               (markdown-table-widget-rendered-separator-string rendered)
                tbl)
               row-ovs)
         ;; Data row overlays.
@@ -566,25 +569,14 @@ in revealed state."
 
 (defun markdown-table-widget--reveal-table (tbl &optional snap-point)
   "Reveal the raw Markdown source for managed table TBL.
-When SNAP-POINT is non-nil and point sits inside the header/delimiter
-block or at a row's end, place point cleanly on the corresponding source
-row's start."
-  (let* ((pt (point))
-         (s-pos (marker-position (markdown-table-widget--table-start-marker tbl)))
-         (h-end (marker-position (markdown-table-widget--table-header-end-marker tbl))))
-    (markdown-table-widget--delete-table-overlays tbl)
-    (setf (markdown-table-widget--table-revealed-p tbl) t)
-    (setq markdown-table-widget--revealed-table tbl)
-    (when (and snap-point s-pos h-end)
-      (cond
-       ;; If point was anywhere in the combined header+delimiter span, land on header.
-       ((and (<= s-pos pt) (<= pt h-end))
-        (goto-char s-pos))
-       ;; Otherwise if point was pushed to row eol by invisibility adjustment,
-       ;; move cleanly to the start of that data row.
-       ((eolp)
-        (goto-char (line-beginning-position)))))
-    (markdown-table-widget--update-sticky-header)))
+When SNAP-POINT is non-nil and point sits at a row's end (for example
+after invisibility adjustment), place point cleanly at that row's start."
+  (markdown-table-widget--delete-table-overlays tbl)
+  (setf (markdown-table-widget--table-revealed-p tbl) t)
+  (setq markdown-table-widget--revealed-table tbl)
+  (when (and snap-point (eolp))
+    (goto-char (line-beginning-position)))
+  (markdown-table-widget--update-sticky-header))
 
 (defun markdown-table-widget--line-blank-p (bol eol)
   "Return non-nil if [BOL, EOL) contains only horizontal whitespace."

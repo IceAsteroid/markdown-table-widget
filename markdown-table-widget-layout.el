@@ -91,8 +91,9 @@
                (:constructor markdown-table-widget-rendered--create)
                (:copier nil))
   "Rendered visual strings for a Markdown table."
-  (header-string "" :type string) ; Top border + header + header separator (or bottom).
-  (row-strings nil)               ; List of strings, one per data row (last includes bottom).
+  (header-string "" :type string)    ; Top border + header visual lines.
+  (separator-string "" :type string) ; Delimiter rule (mid-rule, or bot-rule if no data rows).
+  (row-strings nil)                  ; List of strings, one per data row (last includes bottom).
   (sticky-header "" :type string) ; Default single-line header for `header-line-format'.
   (sticky-data nil)               ; Plist of pre-measured geometry for per-window sticky headers.
   (total-width 0 :type integer)   ; Total rendered width (px or cols).
@@ -1118,12 +1119,10 @@ OPTS is a `markdown-table-widget-layout-opts' struct."
                             ctx padded-cont padded-cont
                             header-cells alignments geom vbar
                             header-face wrap-p))
-             ;; Header overlay shows: top-rule + header lines + mid-rule (or bot-rule if no data rows).
-             (header-str (string-join
-                          (append (list top-rule)
-                                  header-lines
-                                  (list (if data-rows mid-rule bot-rule)))
-                          "\n"))
+             ;; Header overlay shows: top-rule + header lines.
+             ;; Delimiter row gets its own overlay showing mid-rule (or bot-rule if no data rows).
+             (header-str (string-join (cons top-rule header-lines) "\n"))
+             (separator-str (if data-rows mid-rule bot-rule))
              ;; Render data rows (last row carries the bottom border).
              (num-rows (length data-rows))
              (row-idx 0)
@@ -1181,6 +1180,7 @@ OPTS is a `markdown-table-widget-layout-opts' struct."
                    sticky-data 0 0 0)))
             (markdown-table-widget-rendered--create
              :header-string header-str
+             :separator-string separator-str
              :row-strings (nreverse rendered-rows)
              :sticky-header sticky-str
              :sticky-data sticky-data
