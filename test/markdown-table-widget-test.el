@@ -2024,5 +2024,96 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
           (should (cl-some (lambda (l) (string-search "`<br>`" l)) lines)))
         (markdown-table-widget-mode -1)))))
 
+(ert-deftest mtw-test-vertical-navigation-left-cursor-and-no-trapping ()
+  "Vertical motion pins cursor to left edge and never gets trapped from below."
+  (mtw-test--with-buffer
+      (concat "Above\n"
+              "| A | B |\n"
+              "|---|---|\n"
+              "| 1 | 2 |\n"
+              "| 3 | 4 |\n"
+              "Below\n")
+      #'text-mode
+    (markdown-table-widget-mode 1)
+    (let* ((tbl (car markdown-table-widget--tables))
+           (ovs (markdown-table-widget--table-row-ovs tbl))
+           (h-beg (overlay-start (nth 0 ovs)))
+           (h-end (overlay-end (nth 0 ovs)))
+           (r1-beg (overlay-start (nth 1 ovs)))
+           (r2-beg (overlay-start (nth 2 ovs)))
+           (r2-end (overlay-end (nth 2 ovs)))
+           (below-beg (1+ r2-end)))
+      ;; Every rendered row overlay pins visual cursor to index 0 (left edge).
+      (dolist (ov ovs)
+        (let ((bs (overlay-get ov 'before-string)))
+          (should (stringp bs))
+          (should (eq (get-text-property 0 'cursor bs) t))))
+      ;; Keymap remaps `next-line' and `previous-line' on rendered rows.
+      (goto-char r2-beg)
+      (should (eq (key-binding [remap previous-line])
+                  #'markdown-table-widget-previous-line))
+      (should (eq (key-binding [remap next-line])
+                  #'markdown-table-widget-next-line))
+      ;; Stepping UP from row 2 -> row 1 -> header -> Above.
+      (markdown-table-widget-previous-line 1)
+      (should (= (point) r1-beg))
+      (markdown-table-widget-previous-line 1)
+      (should (= (point) h-beg))
+      (markdown-table-widget-previous-line 1)
+      (should (= (point) (point-min)))
+      ;; Stepping DOWN with prefix arg from header -> row 2 -> Below.
+      (goto-char h-beg)
+      (markdown-table-widget-next-line 2)
+      (should (= (point) r2-beg))
+      (markdown-table-widget-next-line 1)
+      (should (= (point) below-beg))
+      ;; Simulate entering from Below and landing at rightmost `r2-end'
+      ;; (as `line-move-visual' does on multi-line `before-string' overlays):
+      ;; `post-command' must snap cursor to `r2-beg' (left edge).
+      (goto-char below-beg)
+      (markdown-table-widget--pre-command)
+      (goto-char r2-end)
+      (let ((this-command 'previous-line))
+        (markdown-table-widget--post-command))
+      (should (= (point) r2-beg))
+      ;; Simulate non-remapped vertical motion (e.g. Evil `k'/`j') trapped on
+      ;; the same multi-line row overlay: `post-command' must advance 1 row.
+      (goto-char r2-end)
+      (markdown-table-widget--pre-command)
+      (let ((this-command 'evil-previous-line))
+        (markdown-table-widget--post-command))
+      (should (= (point) r1-beg))
+      (goto-char h-beg)
+      (markdown-table-widget--pre-command)
+      (goto-char h-end)
+      (let ((this-command 'evil-next-line))
+        (markdown-table-widget--post-command))
+      (should (= (point) r1-beg))
+      ;; Horizontal motion (`forward-char') is NOT hijacked back to row-bol.
+      (goto-char r1-beg)
+      (markdown-table-widget--pre-command)
+      (goto-char (overlay-end (nth 1 ovs)))
+      (let ((this-command 'forward-char))
+        (markdown-table-widget--post-command))
+      (should (= (point) (overlay-end (nth 1 ovs)))))
+    (markdown-table-widget-mode -1))
+  ;; EOF table without trailing newline and table at `point-min'.
+  (mtw-test--with-buffer "| A | B |\n|---|---|\n| 1 | 2 |" #'text-mode
+    (markdown-table-widget-mode 1)
+    (let* ((tbl (car markdown-table-widget--tables))
+           (ovs (markdown-table-widget--table-row-ovs tbl))
+           (h-beg (overlay-start (nth 0 ovs)))
+           (r1-beg (overlay-start (nth 1 ovs))))
+      (goto-char h-beg)
+      (should-error (markdown-table-widget-previous-line 1)
+                    :type 'beginning-of-buffer)
+      (should (= (point) h-beg))
+      (markdown-table-widget-next-line 1)
+      (should (= (point) r1-beg))
+      (should-error (markdown-table-widget-next-line 1)
+                    :type 'end-of-buffer)
+      (should (= (point) r1-beg)))
+    (markdown-table-widget-mode -1)))
+
 (provide 'markdown-table-widget-test)
 ;;; markdown-table-widget-test.el ends here

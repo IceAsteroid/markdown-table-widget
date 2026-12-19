@@ -177,7 +177,11 @@ overlays are preserved untouched."
 
 (defvar-keymap markdown-table-widget-map
   :doc "Keymap active while point is on a rendered Markdown table widget."
-  "e" #'markdown-table-widget-edit)
+  "e" #'markdown-table-widget-edit
+  "<remap> <next-line>" #'markdown-table-widget-next-line
+  "<remap> <previous-line>" #'markdown-table-widget-previous-line
+  "<remap> <next-logical-line>" #'markdown-table-widget-next-line
+  "<remap> <previous-logical-line>" #'markdown-table-widget-previous-line)
 
 (defun markdown-table-widget--eob-edit-filter (_cmd)
   "Activate `markdown-table-widget-edit' at `eobp' on an EOF table widget.
@@ -250,6 +254,27 @@ without a trailing newline; this filter closes that boundary cleanly."
 
 (defvar-local markdown-table-widget--inhibit-change nil
   "Non-nil to ignore `after-change-functions' during internal operations.")
+
+(defvar-local markdown-table-widget--pre-point nil
+  "Buffer position recorded in `pre-command-hook' for row navigation.")
+
+(defconst markdown-table-widget--down-motion-commands
+  '(next-line
+    next-logical-line
+    evil-next-line
+    evil-next-visual-line
+    meow-next
+    meow-next-expand)
+  "Downward line-motion commands handled across rendered table widgets.")
+
+(defconst markdown-table-widget--up-motion-commands
+  '(previous-line
+    previous-logical-line
+    evil-previous-line
+    evil-previous-visual-line
+    meow-prev
+    meow-prev-expand)
+  "Upward line-motion commands handled across rendered table widgets.")
 
 ;;; Environment & geometry helpers
 
@@ -407,11 +432,16 @@ restore the widget display."
 
 (defun markdown-table-widget--make-row-overlay (beg end before-str tbl)
   "Create a row display overlay spanning [BEG, END) with BEFORE-STR for TBL."
-  (let ((ov (make-overlay beg end nil t nil)))
+  (let ((ov (make-overlay beg end nil t nil))
+        (str (copy-sequence before-str)))
+    ;; Pin the visual cursor to the left edge of the rendered row when point
+    ;; is at `beg' (row bol), instead of after the entire `before-string'.
+    (when (> (length str) 0)
+      (put-text-property 0 1 'cursor t str))
     (overlay-put ov 'markdown-table-widget t)
     (overlay-put ov 'markdown-table-widget-table tbl)
     (overlay-put ov 'invisible 'markdown-table-widget)
-    (overlay-put ov 'before-string before-str)
+    (overlay-put ov 'before-string str)
     (overlay-put ov 'evaporate t)
     (overlay-put ov 'priority markdown-table-widget--overlay-priority)
     (overlay-put ov 'isearch-open-invisible #'markdown-table-widget--isearch-open)
@@ -874,6 +904,146 @@ Optional WIN-START supplies the new start position for WINDOW."
       (when (markerp em) (set-marker em nil)))
     (setq markdown-table-widget--dirty-region nil)))
 
+;;; Row-by-row vertical navigation across rendered widgets
+
+(defun markdown-table-widget--row-overlay-at (tbl pos)
+  "Return (INDEX . OVERLAY) for the rendered row of TBL containing POS, or nil."
+  (let ((ovs (markdown-table-widget--table-row-ovs tbl))
+        (idx 0)
+        (found nil))
+    (while (and ovs (not found))
+      (let ((ov (car ovs)))
+        (when (and (overlay-buffer ov)
+                   (<= (overlay-start ov) pos)
+                   (<= pos (overlay-end ov)))
+          (setq found (cons idx ov))))
+      (setq ovs (cdr ovs)
+            idx (1+ idx)))
+    found))
+
+(defun markdown-table-widget--step-rows (tbl row-idx delta &optional noerror)
+  "Move DELTA rows from ROW-IDX inside rendered table TBL.
+Pins point to the target row's beginning (left edge) and exits cleanly
+above or below TBL when DELTA crosses the table boundary.  Unless
+NOERROR is non-nil, signal `beginning-of-buffer' or `end-of-buffer' at
+buffer boundaries."
+  (let* ((ovs (markdown-table-widget--table-row-ovs tbl))
+         (count (length ovs)))
+    (when (> count 0)
+      (let ((target (+ row-idx delta)))
+        (cond
+         ;; Zero motion: snap cleanly to current row's left edge.
+         ((= delta 0)
+          (let ((ov (nth row-idx ovs)))
+            (when (and ov (overlay-buffer ov))
+              (goto-char (overlay-start ov)))))
+
+         ;; Target lies within this table's rendered rows.
+         ((and (>= target 0) (< target count))
+          (let ((ov (nth target ovs)))
+            (when (and ov (overlay-buffer ov))
+              (goto-char (overlay-start ov)))))
+
+         ;; Exiting above the top of this table.
+         ((< target 0)
+          (let* ((first-ov (car ovs))
+                 (first-start (and first-ov (overlay-buffer first-ov)
+                                   (overlay-start first-ov)))
+                 (steps-up (- target)))
+            (if (or (null first-start) (<= first-start (point-min)))
+                (progn
+                  (when first-start (goto-char first-start))
+                  (unless noerror
+                    (signal 'beginning-of-buffer nil)))
+              ;; Step onto the line immediately above `first-start'.
+              (let* ((above-eol (1- first-start))
+                     (above-tbl (markdown-table-widget--table-at-pos above-eol))
+                     (above-hit (and above-tbl
+                                     (not (eq above-tbl tbl))
+                                     (not (markdown-table-widget--table-revealed-p above-tbl))
+                                     (markdown-table-widget--row-overlay-at
+                                      above-tbl above-eol))))
+                (if above-hit
+                    (if (= steps-up 1)
+                        (goto-char (overlay-start (cdr above-hit)))
+                      (markdown-table-widget--step-rows
+                       above-tbl (car above-hit) (- 1 steps-up) noerror))
+                  (goto-char above-eol)
+                  (if (and (not noninteractive) line-move-visual)
+                      (beginning-of-visual-line)
+                    (goto-char (line-beginning-position)))
+                  (when (> steps-up 1)
+                    (line-move (- 1 steps-up) noerror)))))))
+
+         ;; Exiting below the bottom of this table.
+         (t
+          (let* ((last-ov (nth (1- count) ovs))
+                 (last-start (and last-ov (overlay-buffer last-ov)
+                                  (overlay-start last-ov)))
+                 (last-end (and last-ov (overlay-buffer last-ov)
+                                (overlay-end last-ov)))
+                 (excess (- target count)))
+            (if (and last-end
+                     (< last-end (point-max))
+                     (eq (char-after last-end) ?\n))
+                (let* ((after-pos (1+ last-end))
+                       (below-tbl (markdown-table-widget--table-at-pos after-pos))
+                       (below-hit (and below-tbl
+                                       (not (eq below-tbl tbl))
+                                       (not (markdown-table-widget--table-revealed-p below-tbl))
+                                       (markdown-table-widget--row-overlay-at
+                                        below-tbl after-pos))))
+                  (if below-hit
+                      (if (= excess 0)
+                          (goto-char (overlay-start (cdr below-hit)))
+                        (markdown-table-widget--step-rows
+                         below-tbl (car below-hit) excess noerror))
+                    (goto-char after-pos)
+                    (when (> excess 0)
+                      (line-move excess noerror))))
+              ;; Table ends at EOF without a trailing newline.
+              (when (and last-start (< row-idx (1- count)))
+                (goto-char last-start))
+              (unless noerror
+                (signal 'end-of-buffer nil))))))))))
+
+(defun markdown-table-widget--pre-command ()
+  "Record point prior to command execution for table row navigation."
+  (when markdown-table-widget-mode
+    (setq markdown-table-widget--pre-point (point))))
+
+(defun markdown-table-widget--adjust-point-after-motion ()
+  "Keep cursor on the left edge and unstuck after vertical motion into a table.
+Handles entering a table from outside via `next-line'/`previous-line' as
+well as non-remapped vertical motions (such as Evil `j'/`k')."
+  (let* ((cmd this-command)
+         (down-p (memq cmd markdown-table-widget--down-motion-commands))
+         (up-p (memq cmd markdown-table-widget--up-motion-commands)))
+    (when (or down-p up-p)
+      (let* ((pt (point))
+             (tbl (markdown-table-widget--table-at-pos pt))
+             (hit (and tbl
+                       (not (markdown-table-widget--table-revealed-p tbl))
+                       (markdown-table-widget--row-overlay-at tbl pt))))
+        (when hit
+          (let* ((idx (car hit))
+                 (ov (cdr hit))
+                 (ov-beg (overlay-start ov))
+                 (ov-end (overlay-end ov))
+                 (pre markdown-table-widget--pre-point)
+                 (same-row (and (integerp pre)
+                                (<= ov-beg pre)
+                                (<= pre ov-end))))
+            (cond
+             ;; Vertical motion stayed trapped inside the same multi-line
+             ;; row overlay: force a 1-row step in the requested direction.
+             (same-row
+              (markdown-table-widget--step-rows tbl idx (if down-p 1 -1) t))
+             ;; Entered this row from outside (or another row) and landed past
+             ;; its beginning (e.g. on row eol / rightmost edge): snap left.
+             ((/= pt ov-beg)
+              (goto-char ov-beg)))))))))
+
 (defun markdown-table-widget--post-command ()
   "Handle point movement into/out of tables, display changes, and re-rendering."
   (when markdown-table-widget-mode
@@ -907,8 +1077,10 @@ Optional WIN-START supplies the new start position for WINDOW."
             (when-let* ((tbl (markdown-table-widget--table-at-pos pt)))
               (unless (or (markdown-table-widget--table-revealed-p tbl)
                           (eq tbl markdown-table-widget--suppressed-table))
-                (markdown-table-widget--reveal-table tbl nil))))))
-      ;; 4. Refresh sticky header in case scrolling occurred during the command.
+                (markdown-table-widget--reveal-table tbl nil))))
+          ;; 4. Keep cursor on the left edge and unstuck across rendered rows.
+          (markdown-table-widget--adjust-point-after-motion)))
+      ;; 5. Refresh sticky header in case scrolling occurred during the command.
       (when markdown-table-widget-sticky-header
         (markdown-table-widget--update-sticky-header (selected-window))))))
 
@@ -1024,13 +1196,38 @@ When FORCE is non-nil, invalidate the cached layout key first."
   (markdown-table-widget--cancel-timers)
   (markdown-table-widget--clear-dirty-region)
   (setq markdown-table-widget--last-layout-key nil
-        markdown-table-widget--last-display-state nil)
+        markdown-table-widget--last-display-state nil
+        markdown-table-widget--pre-point nil)
   (markdown-table-widget--clear-all-tables)
   (markdown-table-widget-layout-clear-cache (current-buffer))
   (markdown-table-widget--restore-header-line)
   (remove-from-invisibility-spec 'markdown-table-widget))
 
 ;;; Interactive commands
+
+(defun markdown-table-widget-next-line (&optional arg)
+  "Move down ARG rows across a rendered Markdown table widget."
+  (interactive "^p")
+  (let* ((n (or arg 1))
+         (tbl (markdown-table-widget--table-at-pos (point)))
+         (hit (and tbl
+                   (not (markdown-table-widget--table-revealed-p tbl))
+                   (markdown-table-widget--row-overlay-at tbl (point)))))
+    (if hit
+        (markdown-table-widget--step-rows tbl (car hit) n)
+      (line-move n))))
+
+(defun markdown-table-widget-previous-line (&optional arg)
+  "Move up ARG rows across a rendered Markdown table widget."
+  (interactive "^p")
+  (let* ((n (or arg 1))
+         (tbl (markdown-table-widget--table-at-pos (point)))
+         (hit (and tbl
+                   (not (markdown-table-widget--table-revealed-p tbl))
+                   (markdown-table-widget--row-overlay-at tbl (point)))))
+    (if hit
+        (markdown-table-widget--step-rows tbl (car hit) (- n))
+      (line-move (- n)))))
 
 ;;;###autoload
 (defun markdown-table-widget-edit ()
@@ -1113,6 +1310,7 @@ raw Markdown source; moving point away re-renders the widget."
   (if markdown-table-widget-mode
       (progn
         (add-to-invisibility-spec 'markdown-table-widget)
+        (add-hook 'pre-command-hook #'markdown-table-widget--pre-command nil t)
         (add-hook 'post-command-hook #'markdown-table-widget--post-command nil t)
         (add-hook 'after-change-functions #'markdown-table-widget--after-change nil t)
         (add-hook 'window-size-change-functions
@@ -1128,6 +1326,7 @@ raw Markdown source; moving point away re-renders the widget."
         (add-hook 'change-major-mode-hook
                   #'markdown-table-widget--cleanup-buffer nil t)
         (markdown-table-widget--render-buffer t))
+    (remove-hook 'pre-command-hook #'markdown-table-widget--pre-command t)
     (remove-hook 'post-command-hook #'markdown-table-widget--post-command t)
     (remove-hook 'after-change-functions #'markdown-table-widget--after-change t)
     (remove-hook 'window-size-change-functions
