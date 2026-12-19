@@ -39,8 +39,8 @@
 ;;   emoji, inline code, proportional fonts, and inline overlays/SVGs).
 ;; - Automatic cell text wrapping and responsive relayout on window resize
 ;;   and `text-scale-mode' changes.
-;; - Non-destructive overlay rendering (`invisible' + `before-string'); raw
-;;   Markdown buffer text is never altered.
+;; - Non-destructive overlay rendering (`before-string' + per-row `display');
+;;   raw Markdown buffer text is never altered.
 ;; - Row-by-row navigation; press `e' (`markdown-table-widget-edit') on any
 ;;   row to reveal and edit the raw table source, and move point away to
 ;;   re-render automatically (or set `markdown-table-widget-reveal-on-point'
@@ -257,6 +257,9 @@ without a trailing newline; this filter closes that boundary cleanly."
 (defvar-local markdown-table-widget--pre-point nil
   "Buffer position recorded in `pre-command-hook' for row navigation.")
 
+(defvar-local markdown-table-widget--isearch-temp-ov nil
+  "Row overlay temporarily uncovered for the active `isearch' match.")
+
 (defconst markdown-table-widget--down-motion-commands
   '(next-line
     next-logical-line
@@ -308,9 +311,7 @@ Optional WINDOW specifies the window used to measure line-number width."
           (bound-and-true-p display-line-numbers)
           (markdown-table-widget-layout-line-number-width
            win graphic-p (current-buffer))
-          (if (listp buffer-invisibility-spec)
-              (remq 'markdown-table-widget buffer-invisibility-spec)
-            buffer-invisibility-spec))))
+          buffer-invisibility-spec)))
 
 (defun markdown-table-widget--layout-key (&optional window)
   "Return a comparable key representing the layout geometry of WINDOW."
@@ -364,7 +365,8 @@ Optional WINDOW specifies the window used to measure line-number width."
     (markdown-table-widget--destroy-table tbl))
   (setq markdown-table-widget--tables nil
         markdown-table-widget--revealed-table nil
-        markdown-table-widget--suppressed-table nil)
+        markdown-table-widget--suppressed-table nil
+        markdown-table-widget--isearch-temp-ov nil)
   ;; Defensive sweep for any orphaned overlays.
   (remove-overlays (point-min) (point-max) 'markdown-table-widget t))
 
@@ -382,11 +384,13 @@ Optional WINDOW specifies the window used to measure line-number width."
 (defun markdown-table-widget--table-at-pos (pos)
   "Return the managed `markdown-table-widget--table' at POS, or nil."
   (or
-   ;; Fast overlay lookup first.
+   ;; Fast half-open overlay lookup first (`ov-start <= pos < ov-end').
    (cl-some (lambda (ov) (overlay-get ov 'markdown-table-widget-table))
             (overlays-at pos))
-   ;; Check position immediately before POS (e.g. EOF without trailing newline).
-   (when (> pos (point-min))
+   ;; EOF without trailing newline: `pos' sits right at `overlay-end'.
+   (when (and (> pos (point-min))
+              (= pos (point-max))
+              (not (eq (char-before pos) ?\n)))
      (cl-some (lambda (ov)
                 (let ((tbl (overlay-get ov 'markdown-table-widget-table)))
                   (when (and tbl (= (overlay-end ov) pos))
@@ -413,37 +417,94 @@ restore the widget display."
   (when (overlay-buffer ov)
     (if hide-p
         (when (overlay-get ov 'markdown-table-widget-isearch-hidden)
-          (overlay-put ov 'invisible 'markdown-table-widget)
+          (overlay-put ov 'display
+                       (overlay-get ov 'markdown-table-widget-saved-display))
           (overlay-put ov 'before-string
                        (overlay-get ov 'markdown-table-widget-saved-before))
+          (overlay-put ov 'markdown-table-widget-saved-display nil)
           (overlay-put ov 'markdown-table-widget-saved-before nil)
           (overlay-put ov 'markdown-table-widget-isearch-hidden nil))
       (unless (overlay-get ov 'markdown-table-widget-isearch-hidden)
+        (overlay-put ov 'markdown-table-widget-saved-display
+                     (overlay-get ov 'display))
         (overlay-put ov 'markdown-table-widget-saved-before
                      (overlay-get ov 'before-string))
         (overlay-put ov 'markdown-table-widget-isearch-hidden t)
-        (overlay-put ov 'invisible nil)
+        (overlay-put ov 'display nil)
         (overlay-put ov 'before-string nil)))))
+
+(defun markdown-table-widget--isearch-row-overlay-for-match ()
+  "Return the rendered row overlay covering the current `isearch' match, or nil."
+  (let* ((pt (point))
+         (other (bound-and-true-p isearch-other-end))
+         (pos (if (and (integerp other) (< other pt))
+                  (1- pt)
+                pt))
+         (tbl (markdown-table-widget--table-at-pos pos)))
+    (when (and tbl (not (markdown-table-widget--table-revealed-p tbl)))
+      (cdr (markdown-table-widget--row-overlay-at tbl pos)))))
+
+(defun markdown-table-widget--isearch-update-post ()
+  "Temporarily uncover a rendered row overlay when `isearch' lands inside it."
+  (when markdown-table-widget-mode
+    (let ((ov (markdown-table-widget--isearch-row-overlay-for-match))
+          (prev markdown-table-widget--isearch-temp-ov))
+      (when (and prev (not (eq prev ov)))
+        (markdown-table-widget--isearch-open-temporary prev t)
+        (setq markdown-table-widget--isearch-temp-ov nil))
+      (when ov
+        (markdown-table-widget--isearch-open-temporary ov nil)
+        (setq markdown-table-widget--isearch-temp-ov ov)))))
+
+(defun markdown-table-widget--isearch-end ()
+  "Restore temporary `isearch' overlays on quit or reveal table on match exit."
+  (when markdown-table-widget-mode
+    (let ((prev markdown-table-widget--isearch-temp-ov))
+      (setq markdown-table-widget--isearch-temp-ov nil)
+      (if (bound-and-true-p isearch-mode-end-hook-quit)
+          (when prev
+            (markdown-table-widget--isearch-open-temporary prev t))
+        (let* ((ov (or (markdown-table-widget--isearch-row-overlay-for-match)
+                       (and prev (overlay-buffer prev)
+                            (<= (overlay-start prev) (point))
+                            (<= (point) (overlay-end prev))
+                            prev))))
+          (when (and prev (not (eq prev ov)))
+            (markdown-table-widget--isearch-open-temporary prev t))
+          (when ov
+            (markdown-table-widget--isearch-open ov)))))))
 
 ;;; Rendering a parsed table into overlays
 
-(defun markdown-table-widget--make-row-overlay (beg end before-str tbl)
-  "Create a row display overlay spanning [BEG, END) with BEFORE-STR for TBL."
-  (let ((ov (make-overlay beg end nil t nil))
-        (str (copy-sequence before-str)))
-    ;; Pin the visual cursor to the left edge of the rendered row when point
-    ;; is at `beg' (row bol), instead of after the entire `before-string'.
+(defun markdown-table-widget--make-row-overlay (beg eol before-str tbl)
+  "Create a row display overlay for line [BEG, EOL] with BEFORE-STR for TBL.
+Includes the trailing newline (when present) inside the overlay and
+replaces the entire source row with a freshly allocated single-character
+`display' string (`\"\\n\"' or `\" \"'), matching `org-table-widget'.
+This makes every table row a single atomic stop for `forward-char' and
+`backward-char' while `before-string' renders pixel-aligned content."
+  (let* ((ov-end (if (and (< eol (point-max))
+                          (eq (char-after eol) ?\n))
+                     (1+ eol)
+                   eol))
+         (ov (make-overlay beg ov-end nil t nil))
+         (str (copy-sequence before-str))
+         ;; Each row must own a distinct string object: redisplay compares
+         ;; adjacent `display' strings with `eq' and would otherwise merge
+         ;; neighboring rows into one stretch.
+         (disp (copy-sequence (if (and (> ov-end beg)
+                                       (eq (char-before ov-end) ?\n))
+                                  "\n"
+                                " "))))
+    ;; Pin the visual cursor to the left edge of the rendered row.
     (when (> (length str) 0)
       (put-text-property 0 1 'cursor t str))
     (overlay-put ov 'markdown-table-widget t)
     (overlay-put ov 'markdown-table-widget-table tbl)
-    (overlay-put ov 'invisible 'markdown-table-widget)
     (overlay-put ov 'before-string str)
+    (overlay-put ov 'display disp)
     (overlay-put ov 'evaporate t)
     (overlay-put ov 'priority markdown-table-widget--overlay-priority)
-    (overlay-put ov 'isearch-open-invisible #'markdown-table-widget--isearch-open)
-    (overlay-put ov 'isearch-open-invisible-temporary
-                 #'markdown-table-widget--isearch-open-temporary)
     ov))
 
 (defun markdown-table-widget--ensure-table-fontified (parsed)
@@ -899,7 +960,10 @@ Optional WIN-START supplies the new start position for WINDOW."
 ;;; Row-by-row vertical navigation across rendered widgets
 
 (defun markdown-table-widget--row-overlay-at (tbl pos)
-  "Return (INDEX . OVERLAY) for the rendered row of TBL containing POS, or nil."
+  "Return (INDEX . OVERLAY) for the rendered row of TBL containing POS, or nil.
+Row overlays are adjacent half-open ranges `[bol, next-bol)', with a
+special boundary match at `point-max' for EOF tables lacking a trailing
+newline."
   (let ((ovs (markdown-table-widget--table-row-ovs tbl))
         (idx 0)
         (found nil))
@@ -907,11 +971,20 @@ Optional WIN-START supplies the new start position for WINDOW."
       (let ((ov (car ovs)))
         (when (and (overlay-buffer ov)
                    (<= (overlay-start ov) pos)
-                   (<= pos (overlay-end ov)))
+                   (< pos (overlay-end ov)))
           (setq found (cons idx ov))))
       (setq ovs (cdr ovs)
             idx (1+ idx)))
-    found))
+    (or found
+        (when (and (> pos (point-min))
+                   (= pos (point-max))
+                   (not (eq (char-before pos) ?\n)))
+          (let* ((all (markdown-table-widget--table-row-ovs tbl))
+                 (last-idx (1- (length all)))
+                 (last-ov (and (>= last-idx 0) (nth last-idx all))))
+            (when (and last-ov (overlay-buffer last-ov)
+                       (= (overlay-end last-ov) pos))
+              (cons last-idx last-ov)))))))
 
 (defun markdown-table-widget--step-rows (tbl row-idx delta &optional noerror)
   "Move DELTA rows from ROW-IDX inside rendered table TBL.
@@ -974,11 +1047,12 @@ buffer boundaries."
                                   (overlay-start last-ov)))
                  (last-end (and last-ov (overlay-buffer last-ov)
                                 (overlay-end last-ov)))
+                 (has-trailing-nl (and last-end
+                                       (> last-end (or last-start 0))
+                                       (eq (char-before last-end) ?\n)))
                  (excess (- target count)))
-            (if (and last-end
-                     (< last-end (point-max))
-                     (eq (char-after last-end) ?\n))
-                (let* ((after-pos (1+ last-end))
+            (if has-trailing-nl
+                (let* ((after-pos last-end)
                        (below-tbl (markdown-table-widget--table-at-pos after-pos))
                        (below-hit (and below-tbl
                                        (not (eq below-tbl tbl))
@@ -1005,36 +1079,53 @@ buffer boundaries."
     (setq markdown-table-widget--pre-point (point))))
 
 (defun markdown-table-widget--adjust-point-after-motion ()
-  "Keep cursor on the left edge and unstuck after vertical motion into a table.
-Handles entering a table from outside via `next-line'/`previous-line' as
-well as non-remapped vertical motions (such as Evil `j'/`k')."
+  "Keep cursor on the left edge and 1-to-1 across rows after vertical motion.
+Handles entering a table from outside via `next-line'/`previous-line'
+\(including preventing `display' newlines from skipping the header row)
+as well as non-remapped vertical motions (such as Evil `j'/`k')."
   (let* ((cmd this-command)
          (down-p (memq cmd markdown-table-widget--down-motion-commands))
-         (up-p (memq cmd markdown-table-widget--up-motion-commands)))
-    (when (or down-p up-p)
+         (up-p (memq cmd markdown-table-widget--up-motion-commands))
+         (pre markdown-table-widget--pre-point))
+    (when (and (or down-p up-p) (integerp pre))
       (let* ((pt (point))
-             (tbl (markdown-table-widget--table-at-pos pt))
-             (hit (and tbl
-                       (not (markdown-table-widget--table-revealed-p tbl))
-                       (markdown-table-widget--row-overlay-at tbl pt))))
-        (when hit
-          (let* ((idx (car hit))
-                 (ov (cdr hit))
-                 (ov-beg (overlay-start ov))
-                 (ov-end (overlay-end ov))
-                 (pre markdown-table-widget--pre-point)
-                 (same-row (and (integerp pre)
-                                (<= ov-beg pre)
-                                (<= pre ov-end))))
-            (cond
-             ;; Vertical motion stayed trapped inside the same multi-line
-             ;; row overlay: force a 1-row step in the requested direction.
-             (same-row
-              (markdown-table-widget--step-rows tbl idx (if down-p 1 -1) t))
-             ;; Entered this row from outside (or another row) and landed past
-             ;; its beginning (e.g. on row eol / rightmost edge): snap left.
-             ((/= pt ov-beg)
-              (goto-char ov-beg)))))))))
+             (pre-tbl (markdown-table-widget--table-at-pos pre))
+             (pre-hit (and pre-tbl
+                           (not (markdown-table-widget--table-revealed-p pre-tbl))
+                           (markdown-table-widget--row-overlay-at pre-tbl pre))))
+        (cond
+         ;; Non-remapped vertical motion starting on a rendered table row
+         ;; (e.g. Evil `j'/`k' or `C-p' from EOF without trailing newline):
+         ;; step cleanly 1 row in the requested direction.
+         (pre-hit
+          (let ((step (if down-p 1 -1)))
+            (markdown-table-widget--step-rows pre-tbl (car pre-hit) step t)))
+         ;; Entering a rendered table from the line immediately above it via
+         ;; `next-line': `vertical-motion' across multi-line `display' rows can
+         ;; jump past the header row; land cleanly on row 0 (header).
+         ((and down-p
+               (null last-prefix-arg)
+               (let ((next-bol (save-excursion
+                                 (goto-char pre)
+                                 (when (zerop (forward-line 1))
+                                   (point)))))
+                 (when (and next-bol (< next-bol pt))
+                   (let* ((tbl (markdown-table-widget--table-at-pos next-bol))
+                          (hit (and tbl
+                                    (not (markdown-table-widget--table-revealed-p tbl))
+                                    (markdown-table-widget--row-overlay-at
+                                     tbl next-bol))))
+                     (when (and hit (= (car hit) 0))
+                       (goto-char (overlay-start (cdr hit)))
+                       t))))))
+         ;; Landed inside a rendered row overlay from outside: snap to left edge.
+         (t
+          (let* ((tbl (markdown-table-widget--table-at-pos pt))
+                 (hit (and tbl
+                           (not (markdown-table-widget--table-revealed-p tbl))
+                           (markdown-table-widget--row-overlay-at tbl pt))))
+            (when (and hit (/= pt (overlay-start (cdr hit))))
+              (goto-char (overlay-start (cdr hit)))))))))))
 
 (defun markdown-table-widget--post-command ()
   "Handle point movement into/out of tables, display changes, and re-rendering."
@@ -1189,11 +1280,11 @@ When FORCE is non-nil, invalidate the cached layout key first."
   (markdown-table-widget--clear-dirty-region)
   (setq markdown-table-widget--last-layout-key nil
         markdown-table-widget--last-display-state nil
-        markdown-table-widget--pre-point nil)
+        markdown-table-widget--pre-point nil
+        markdown-table-widget--isearch-temp-ov nil)
   (markdown-table-widget--clear-all-tables)
   (markdown-table-widget-layout-clear-cache (current-buffer))
-  (markdown-table-widget--restore-header-line)
-  (remove-from-invisibility-spec 'markdown-table-widget))
+  (markdown-table-widget--restore-header-line))
 
 ;;; Interactive commands
 
@@ -1301,9 +1392,12 @@ raw Markdown source; moving point away re-renders the widget."
   :group 'markdown-table-widget
   (if markdown-table-widget-mode
       (progn
-        (add-to-invisibility-spec 'markdown-table-widget)
         (add-hook 'pre-command-hook #'markdown-table-widget--pre-command nil t)
         (add-hook 'post-command-hook #'markdown-table-widget--post-command nil t)
+        (add-hook 'isearch-update-post-hook
+                  #'markdown-table-widget--isearch-update-post nil t)
+        (add-hook 'isearch-mode-end-hook
+                  #'markdown-table-widget--isearch-end nil t)
         (add-hook 'after-change-functions #'markdown-table-widget--after-change nil t)
         (add-hook 'window-size-change-functions
                   #'markdown-table-widget--window-size-change nil t)
@@ -1320,6 +1414,10 @@ raw Markdown source; moving point away re-renders the widget."
         (markdown-table-widget--render-buffer t))
     (remove-hook 'pre-command-hook #'markdown-table-widget--pre-command t)
     (remove-hook 'post-command-hook #'markdown-table-widget--post-command t)
+    (remove-hook 'isearch-update-post-hook
+                 #'markdown-table-widget--isearch-update-post t)
+    (remove-hook 'isearch-mode-end-hook
+                 #'markdown-table-widget--isearch-end t)
     (remove-hook 'after-change-functions #'markdown-table-widget--after-change t)
     (remove-hook 'window-size-change-functions
                  #'markdown-table-widget--window-size-change t)

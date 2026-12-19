@@ -559,19 +559,23 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
         (should (equal (buffer-string) src))
         (should-not (buffer-modified-p))
         (should (= (length markdown-table-widget--tables) 1))
-        ;; 1 header + 1 separator + 2 data row overlays = 4 row overlays.
-        (should (= (length (markdown-table-widget--table-row-ovs
-                            (car markdown-table-widget--tables)))
-                   4))
-        (should (memq 'markdown-table-widget buffer-invisibility-spec))
+        ;; 1 header + 1 separator + 2 data row overlays = 4 row overlays,
+        ;; each owning a distinct (non-`eq') `display' string so Emacs never
+        ;; merges adjacent rows.
+        (let ((ovs (markdown-table-widget--table-row-ovs
+                    (car markdown-table-widget--tables))))
+          (should (= (length ovs) 4))
+          (dotimes (i (1- (length ovs)))
+            (should (equal (overlay-get (nth i ovs) 'display) "\n"))
+            (should-not (eq (overlay-get (nth i ovs) 'display)
+                            (overlay-get (nth (1+ i) ovs) 'display)))))
         ;; Disable mode: complete teardown.
         (markdown-table-widget-mode -1)
         (should-not markdown-table-widget-mode)
         (should (equal (buffer-string) src))
         (should (null markdown-table-widget--tables))
         (should (null (seq-filter (lambda (ov) (overlay-get ov 'markdown-table-widget))
-                                  (overlays-in (point-min) (point-max)))))
-        (should-not (memq 'markdown-table-widget buffer-invisibility-spec))))))
+                                  (overlays-in (point-min) (point-max)))))))))
 
 (ert-deftest mtw-test-terminal-toggle ()
   "When `markdown-table-widget-enable-in-terminal' is nil, batch/terminal renders nothing."
@@ -729,25 +733,33 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
     (markdown-table-widget-mode -1)))
 
 (ert-deftest mtw-test-isearch-hooks ()
-  "Verify `isearch-open-invisible-temporary' and `isearch-open-invisible'."
+  "Verify `isearch' temporary reveal/restore and permanent reveal on match exit."
   (mtw-test--with-buffer
       "| A | B |\n|---|---|\n| needle | hay |\n"
       #'text-mode
     (markdown-table-widget-mode 1)
     (let* ((tbl (car markdown-table-widget--tables))
            (data-ov (nth 2 (markdown-table-widget--table-row-ovs tbl)))
-           (orig-before (overlay-get data-ov 'before-string)))
-      (should (eq (overlay-get data-ov 'invisible) 'markdown-table-widget))
-      ;; Temporary open exposes text.
-      (markdown-table-widget--isearch-open-temporary data-ov nil)
-      (should-not (overlay-get data-ov 'invisible))
+           (orig-before (overlay-get data-ov 'before-string))
+           (orig-disp (overlay-get data-ov 'display)))
+      (should (equal orig-disp "\n"))
+      ;; Temporary open via `isearch-update-post' exposes raw text.
+      (goto-char (overlay-start data-ov))
+      (search-forward "needle")
+      (let ((isearch-other-end (match-beginning 0)))
+        (markdown-table-widget--isearch-update-post))
+      (should-not (overlay-get data-ov 'display))
       (should-not (overlay-get data-ov 'before-string))
-      ;; Temporary close restores overlay cleanly.
-      (markdown-table-widget--isearch-open-temporary data-ov t)
-      (should (eq (overlay-get data-ov 'invisible) 'markdown-table-widget))
+      ;; Canceling `isearch' (`C-g') restores the row overlay cleanly.
+      (let ((isearch-mode-end-hook-quit t))
+        (markdown-table-widget--isearch-end))
+      (should (equal (overlay-get data-ov 'display) orig-disp))
       (should (equal (overlay-get data-ov 'before-string) orig-before))
-      ;; Permanent open reveals whole table for editing.
-      (markdown-table-widget--isearch-open data-ov)
+      ;; Accepting a match (`RET') permanently reveals the whole table.
+      (let ((isearch-other-end (match-beginning 0)))
+        (markdown-table-widget--isearch-update-post)
+        (let ((isearch-mode-end-hook-quit nil))
+          (markdown-table-widget--isearch-end)))
       (should (markdown-table-widget--table-revealed-p tbl))
       (should (eq markdown-table-widget--revealed-table tbl)))
     (markdown-table-widget-mode -1)))
@@ -2044,24 +2056,27 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
     (let* ((tbl (car markdown-table-widget--tables))
            (ovs (markdown-table-widget--table-row-ovs tbl))
            (h-beg (overlay-start (nth 0 ovs)))
-           (h-end (overlay-end (nth 0 ovs)))
            (sep-beg (overlay-start (nth 1 ovs)))
            (r1-beg (overlay-start (nth 2 ovs)))
            (r2-beg (overlay-start (nth 3 ovs)))
            (r2-end (overlay-end (nth 3 ovs)))
-           (below-beg (1+ r2-end)))
+           (below-beg r2-end))
       (should (= (length ovs) 4))
-      ;; Every rendered row overlay (including separator) pins cursor to col 0.
+      ;; Every rendered row overlay (including separator) pins cursor to col 0
+      ;; and spans `[bol, next-bol)' with its own distinct `display' string.
       (dolist (ov ovs)
         (let ((bs (overlay-get ov 'before-string)))
           (should (stringp bs))
-          (should (eq (get-text-property 0 'cursor bs) t))))
+          (should (eq (get-text-property 0 'cursor bs) t))
+          (should (equal (overlay-get ov 'display) "\n"))))
       ;; Keymap remaps `next-line' and `previous-line' on rendered rows.
       (goto-char r2-beg)
       (should (eq (key-binding [remap previous-line])
                   #'markdown-table-widget-previous-line))
       (should (eq (key-binding [remap next-line])
                   #'markdown-table-widget-next-line))
+      ;; `Below' is strictly outside the table (`table-at-pos' must return nil).
+      (should-not (markdown-table-widget--table-at-pos below-beg))
       ;; Stepping UP from row 2 -> row 1 -> separator -> header -> Above.
       (markdown-table-widget-previous-line 1)
       (should (= (point) r1-beg))
@@ -2087,35 +2102,35 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
       (markdown-table-widget--post-command)
       (setq tbl (car markdown-table-widget--tables)
             ovs (markdown-table-widget--table-row-ovs tbl))
-      ;; Simulate entering from Below and landing at rightmost `r2-end'
-      ;; (as `line-move-visual' does on multi-line `before-string' overlays):
-      ;; `post-command' must snap cursor to `r2-beg' (left edge).
+      ;; Simulate entering from Above where `vertical-motion' skips header to `sep-beg':
+      ;; `post-command' must land cleanly on `h-beg' (row 0 / header).
+      (goto-char (point-min))
+      (markdown-table-widget--pre-command)
+      (goto-char sep-beg)
+      (let ((this-command 'next-line)
+            (last-prefix-arg nil))
+        (markdown-table-widget--post-command))
+      (should (= (point) h-beg))
+      ;; Simulate entering from Below and landing inside row 2: snaps to `r2-beg'.
       (goto-char below-beg)
       (markdown-table-widget--pre-command)
-      (goto-char r2-end)
+      (goto-char (1- r2-end))
       (let ((this-command 'previous-line))
         (markdown-table-widget--post-command))
       (should (= (point) r2-beg))
-      ;; Simulate non-remapped vertical motion (e.g. Evil `k'/`j') trapped on
-      ;; the same multi-line row overlay: `post-command' must advance 1 row.
-      (goto-char r2-end)
+      ;; Simulate non-remapped vertical motion (Evil `k'/`j') on rendered rows:
+      ;; advances cleanly 1 row at a time.
+      (goto-char r2-beg)
       (markdown-table-widget--pre-command)
       (let ((this-command 'evil-previous-line))
         (markdown-table-widget--post-command))
       (should (= (point) r1-beg))
       (goto-char h-beg)
       (markdown-table-widget--pre-command)
-      (goto-char h-end)
+      (goto-char r1-beg)
       (let ((this-command 'evil-next-line))
         (markdown-table-widget--post-command))
-      (should (= (point) sep-beg))
-      ;; Horizontal motion (`forward-char') is NOT hijacked back to row-bol.
-      (goto-char r1-beg)
-      (markdown-table-widget--pre-command)
-      (goto-char (overlay-end (nth 2 ovs)))
-      (let ((this-command 'forward-char))
-        (markdown-table-widget--post-command))
-      (should (= (point) (overlay-end (nth 2 ovs)))))
+      (should (= (point) sep-beg)))
     (markdown-table-widget-mode -1))
   ;; EOF table without trailing newline and table at `point-min'.
   (mtw-test--with-buffer "| A | B |\n|---|---|\n| 1 | 2 |" #'text-mode
@@ -2125,6 +2140,7 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
            (h-beg (overlay-start (nth 0 ovs)))
            (sep-beg (overlay-start (nth 1 ovs)))
            (r1-beg (overlay-start (nth 2 ovs))))
+      (should (equal (overlay-get (nth 2 ovs) 'display) " "))
       (goto-char h-beg)
       (should-error (markdown-table-widget-previous-line 1)
                     :type 'beginning-of-buffer)
