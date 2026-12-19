@@ -94,6 +94,18 @@ Run `M-x customize-group RET markdown-table-widget RET` to configure:
 - `markdown-table-widget-border` — Borders and horizontal rules (inherits from `shadow` and `fixed-pitch`).
 - `markdown-table-widget-zebra` — Alternating data-row background shading.
 
+## Acknowledgments & Related Projects
+
+This package was deeply inspired by [Yibie](https://github.com/yibie)'s Emacs work—in particular **[org-table-widget](https://github.com/yibie/org-table-widget)**, from which `markdown-table-widget` draws its core UX model (non-destructive pixel-aligned table overlays, `e`-to-edit raw source, sticky headers, and 1-to-1 row navigation) as well as the per-row overlay technique of combining `before-string` (with `'cursor t`) and a freshly allocated single-character `display` replacement (`"\n"` / `" "`) spanning each source row and its trailing newline.
+
+Whereas `org-table-widget` builds on Yibie's general-purpose [textui](https://github.com/yibie/textui) UI runtime, `markdown-table-widget` uses a small dedicated table layout module solely to keep this minor mode self-contained with zero external package dependencies for `markdown-ts-mode` and `markdown-mode` users.
+
+If you want more than a table-only minor mode:
+
+- **[yibie/md-mode](https://github.com/yibie/md-mode)** — Use `md-mode` if you want a full, Org-inspired Markdown major mode with same-buffer rendering for whole documents (headings, callouts, code blocks, math, and tables built on `textui`).
+- **[yibie/org-table-widget](https://github.com/yibie/org-table-widget)** — The original package that inspired this one, providing responsive pixel-aligned table widgets in Org mode.
+- **[Thysrael/markdown-ts-appear](https://github.com/Thysrael/markdown-ts-appear)** — Pairs cleanly with `markdown-table-widget` in Emacs 31+'s `markdown-ts-mode` to handle inline markup hiding, callouts, LaTeX math, and Mermaid diagrams (set `markdown-ts-appear-table-style` to `'raw`).
+
 ## Development & Testing
 
 ```sh

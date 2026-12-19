@@ -30,9 +30,15 @@
 ;; (`markdown-ts-mode', `markdown-mode', `gfm-mode', etc.) without modifying
 ;; the underlying buffer text.
 ;;
-;; Modeled after `org-table-widget' by Yibie, with a self-contained layout
-;; engine (zero external package dependencies) and clean composability with
-;; `markdown-ts-appear'.
+;; Deeply inspired by `org-table-widget' by Yibie
+;; (https://github.com/yibie/org-table-widget), including its UX model and
+;; per-row `before-string' + unique `display' + `cursor' overlay technique.
+;; Rather than depending on Yibie's general-purpose `textui' runtime, this
+;; package ships a small dedicated table layout module to remain
+;; zero-dependency for `markdown-ts-mode' and `markdown-mode' users, while
+;; composing cleanly with `markdown-ts-appear'.  Users looking for a full,
+;; Org-inspired Markdown major mode with whole-document rendering should
+;; consider Yibie's `md-mode' (https://github.com/yibie/md-mode).
 ;;
 ;; Features:
 ;; - Pixel-accurate column alignment on graphical frames (mixed CJK, Latin,
@@ -480,9 +486,10 @@ restore the widget display."
   "Create a row display overlay for line [BEG, EOL] with BEFORE-STR for TBL.
 Includes the trailing newline (when present) inside the overlay and
 replaces the entire source row with a freshly allocated single-character
-`display' string (`\"\\n\"' or `\" \"'), matching `org-table-widget'.
-This makes every table row a single atomic stop for `forward-char' and
-`backward-char' while `before-string' renders pixel-aligned content."
+`display' string (`\"\\n\"' or `\" \"'), adapting the overlay technique
+from Yibie's `org-table-widget'.  This makes every table row a single
+atomic stop for `forward-char' and `backward-char' while `before-string'
+renders pixel-aligned content."
   (let* ((ov-end (if (and (< eol (point-max))
                           (eq (char-after eol) ?\n))
                      (1+ eol)
