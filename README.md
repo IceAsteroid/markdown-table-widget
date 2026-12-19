@@ -45,7 +45,7 @@ Modeled after [org-table-widget](https://github.com/yibie/org-table-widget) by Y
 
 ### Composing with `markdown-ts-appear`
 
-When using `markdown-table-widget` alongside `markdown-ts-appear` in `markdown-ts-mode`, disable `markdown-ts-appear`'s own table rendering so `markdown-table-widget` owns tables while `markdown-ts-appear` continues handling inline markup, headings, and math previews:
+`markdown-ts-appear` includes its own wrapped table view based on character-column (`string-width`) alignment, which works best when table faces use a strict 1:2 monospaced CJK/Latin font. If you prefer **pixel-accurate alignment** (for `variable-pitch-mode`/proportional fonts, arbitrary CJK fonts, emoji, mixed inline faces, or inline math SVGs) as well as **sticky headers** and `org-table-widget`-style `e`-to-edit row navigation, disable `markdown-ts-appear`'s table rendering so `markdown-table-widget` handles tables while `markdown-ts-appear` continues handling inline markup, headings, callouts, math, and diagrams:
 
 ```elisp
 (setq markdown-ts-appear-table-style 'raw)
