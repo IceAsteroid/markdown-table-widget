@@ -2154,5 +2154,801 @@ Enables terminal rendering so tests run deterministically in batch Emacs."
       (should (= (point) r1-beg)))
     (markdown-table-widget-mode -1)))
 
+;;; ---------------------------------------------------------------------------
+;;; 7. Row-level reveal, edit-scope, reveal-on-point, and overlay priority
+;;; ---------------------------------------------------------------------------
+
+(defun mtw-test--covered-row-indices (tbl)
+  "Return indices of row overlays in TBL that are currently displaying widgets."
+  (let ((ovs (markdown-table-widget--table-row-ovs tbl))
+        (idx 0)
+        (out nil))
+    (dolist (ov ovs)
+      (when (and (overlay-buffer ov)
+                 (overlay-get ov 'display)
+                 (overlay-get ov 'before-string))
+        (push idx out))
+      (setq idx (1+ idx)))
+    (nreverse out)))
+
+(ert-deftest mtw-test-edit-scope-and-prefix-arg ()
+  "Verify `markdown-table-widget-edit-scope' (`table'/`row') and `C-u e'."
+  (let ((src "Before\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\nAfter\n"))
+    ;; 1. Default `edit-scope' is `table': `e' -> full table, `C-u e' -> row.
+    (mtw-test--with-buffer src #'text-mode
+      (should (eq markdown-table-widget-edit-scope 'table))
+      (markdown-table-widget-mode 1)
+      (goto-char (point-min))
+      (forward-line 3) ; `| 1 | 2 |' (row index 2)
+      ;; `C-u e' enters row-edit mode: only row 2 uncovered, others covered!
+      (markdown-table-widget-edit '(4))
+      (let ((tbl (car markdown-table-widget--tables)))
+        (should-not markdown-table-widget--revealed-table)
+        (should (eq markdown-table-widget--row-edit-table tbl))
+        (should (markdown-table-widget--table-row-edit-p tbl))
+        (should-not (markdown-table-widget--table-revealed-p tbl))
+        (should (equal (mtw-test--covered-row-indices tbl) '(0 1 3)))
+        ;; Keymap disabled so typing `e' inserts normally.
+        (should (eq (key-binding (kbd "e")) #'self-insert-command))
+        ;; Upgrading row-edit -> full table via `markdown-table-widget-edit' (no arg).
+        (markdown-table-widget-edit)
+        (should (eq markdown-table-widget--revealed-table tbl))
+        (should-not markdown-table-widget--row-edit-table)
+        (should (markdown-table-widget--table-revealed-p tbl))
+        (should-not (markdown-table-widget--table-row-edit-p tbl))
+        ;; Downgrading full table -> row-edit via `C-u'.
+        (markdown-table-widget-edit '(4))
+        (should-not markdown-table-widget--revealed-table)
+        (should markdown-table-widget--row-edit-table)
+        (should (equal (mtw-test--covered-row-indices
+                        markdown-table-widget--row-edit-table)
+                       '(0 1 3))))
+      (markdown-table-widget-mode -1))
+    ;; 2. `edit-scope' = `row': `e' -> row-edit, `C-u e' -> full table.
+    (mtw-test--with-buffer src #'text-mode
+      (let ((markdown-table-widget-edit-scope 'row))
+        (markdown-table-widget-mode 1)
+        (goto-char (point-min))
+        (forward-line 2) ; delimiter row (index 1)
+        (markdown-table-widget-edit)
+        (let ((tbl (car markdown-table-widget--tables)))
+          (should (eq markdown-table-widget--row-edit-table tbl))
+          (should (equal (mtw-test--covered-row-indices tbl) '(0 2 3)))
+          (should (eq (key-binding (kbd "e")) #'self-insert-command)))
+        ;; Leave table -> exits row-edit and restores widget keymap.
+        (goto-char (point-min))
+        (markdown-table-widget--post-command)
+        (should-not markdown-table-widget--row-edit-table)
+        (let ((tbl (car markdown-table-widget--tables)))
+          (should (equal (mtw-test--covered-row-indices tbl) '(0 1 2 3))))
+        ;; Re-enter on row 3 and press `C-u e' -> full table!
+        (goto-char (point-min))
+        (forward-line 4)
+        (should (eq (key-binding (kbd "e")) #'markdown-table-widget-edit))
+        (markdown-table-widget-edit '(4))
+        (should markdown-table-widget--revealed-table)
+        (should-not markdown-table-widget--row-edit-table)
+        (markdown-table-widget-mode -1))))
+  ;; 3. EOF table without trailing newline: `e' in `row' mode at `eobp'.
+  (mtw-test--with-buffer "| A | B |\n|---|---|\n| 1 | 2 |" #'text-mode
+    (let ((markdown-table-widget-edit-scope 'row))
+      (markdown-table-widget-mode 1)
+      (goto-char (point-max))
+      (should (eq (key-binding (kbd "e")) #'markdown-table-widget-edit))
+      (call-interactively (key-binding (kbd "e")))
+      (should markdown-table-widget--row-edit-table)
+      (should (equal (mtw-test--covered-row-indices
+                      markdown-table-widget--row-edit-table)
+                     '(0 1)))
+      ;; Snapped to row bol, and moving back to `eobp' lets `e' self-insert!
+      (should (bolp))
+      (goto-char (point-max))
+      (should (eq (key-binding (kbd "e")) #'self-insert-command))
+      (markdown-table-widget-mode -1))))
+
+(ert-deftest mtw-test-row-edit-o1-switching-and-dirty-reconcile ()
+  "Unmodified row switching is O(1) (0 parses/layouts); edits reconcile on leave."
+  (mtw-test--with-buffer
+      "Before\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |\nAfter\n"
+      #'text-mode
+    (let ((markdown-table-widget-edit-scope 'row)
+          (parse-calls 0)
+          (layout-calls 0))
+      (markdown-table-widget-mode 1)
+      (let* ((orig-parse (symbol-function 'markdown-table-widget-parse-tables))
+             (orig-layout (symbol-function 'markdown-table-widget-layout-render))
+             (tbl (car markdown-table-widget--tables))
+             (ovs (markdown-table-widget--table-row-ovs tbl))
+             (orig-befores (mapcar (lambda (ov) (overlay-get ov 'before-string)) ovs))
+             (orig-disps (mapcar (lambda (ov) (overlay-get ov 'display)) ovs)))
+        (cl-letf (((symbol-function 'markdown-table-widget-parse-tables)
+                   (lambda (&rest args)
+                     (setq parse-calls (1+ parse-calls))
+                     (apply orig-parse args)))
+                  ((symbol-function 'markdown-table-widget-layout-render)
+                   (lambda (&rest args)
+                     (setq layout-calls (1+ layout-calls))
+                     (apply orig-layout args))))
+          ;; Enter row-edit on row 2 (`| 1 | 2 |'): 0 parse/layout calls.
+          (goto-char (overlay-start (nth 2 ovs)))
+          (markdown-table-widget-edit)
+          (should (= parse-calls 0))
+          (should (= layout-calls 0))
+          (should (equal (mtw-test--covered-row-indices tbl) '(0 1 3 4)))
+          ;; Step across rows 3 -> 4 -> 1 -> 0 -> 2 without edits: O(1)!
+          (dolist (row-idx '(3 4 1 0 2))
+            (goto-char (overlay-start (nth row-idx ovs)))
+            (markdown-table-widget--post-command)
+            (should (eq markdown-table-widget--row-edit-table tbl))
+            (should (equal (mtw-test--covered-row-indices tbl)
+                           (remq row-idx (list 0 1 2 3 4)))))
+          (should (= parse-calls 0))
+          (should (= layout-calls 0))
+          ;; Leave table without edits: O(1), original cached overlays intact!
+          (goto-char (point-min))
+          (markdown-table-widget--post-command)
+          (should (= parse-calls 0))
+          (should (= layout-calls 0))
+          (should-not markdown-table-widget--row-edit-table)
+          (should (equal (mtw-test--covered-row-indices tbl) '(0 1 2 3 4)))
+          (dotimes (i (length ovs))
+            (should (eq (overlay-get (nth i ovs) 'before-string)
+                        (nth i orig-befores)))
+            (should (eq (overlay-get (nth i ovs) 'display)
+                        (nth i orig-disps))))
+          (should-not (markdown-table-widget--table-active-row-start-marker tbl))
+          (should-not (markdown-table-widget--table-active-row-end-marker tbl))
+          ;; Re-enter on row 2, edit AT BOL and inside row: 0 parse while on row!
+          (goto-char (overlay-start (nth 2 ovs)))
+          (markdown-table-widget-edit)
+          (insert " ")
+          (beginning-of-line)
+          (markdown-table-widget--post-command)
+          (should (= parse-calls 0))
+          (should (= layout-calls 0))
+          (should (eq markdown-table-widget--row-edit-table tbl))
+          (delete-char 1)
+          (search-forward "1")
+          (replace-match "WIDE_CELL_VALUE")
+          (markdown-table-widget--post-command)
+          (should (= parse-calls 0))
+          (should (= layout-calls 0))
+          ;; Move to row 3 -> triggers exactly 1 parse & 1 layout reconciliation!
+          (forward-line 1)
+          (markdown-table-widget--post-command)
+          (should (= parse-calls 1))
+          (should (= layout-calls 1))
+          (let ((new-tbl markdown-table-widget--row-edit-table))
+            (should new-tbl)
+            (should (equal (mtw-test--covered-row-indices new-tbl) '(0 1 2 4)))
+            (should (string-search
+                     "WIDE_CELL_VALUE"
+                     (overlay-get (nth 2 (markdown-table-widget--table-row-ovs new-tbl))
+                                  'before-string)))
+            ;; Moving to row 1 without editing row 3 is O(1) again!
+            (goto-char (overlay-start
+                        (nth 1 (markdown-table-widget--table-row-ovs new-tbl))))
+            (markdown-table-widget--post-command)
+            (should (= parse-calls 1))
+            (should (= layout-calls 1))
+            (should (equal (mtw-test--covered-row-indices new-tbl) '(0 2 3 4))))
+          ;; Edit row 4 and leave table completely -> 1 reconcile, exits row-edit.
+          (goto-char (overlay-start
+                      (nth 4 (markdown-table-widget--table-row-ovs
+                              markdown-table-widget--row-edit-table))))
+          (markdown-table-widget--post-command)
+          (search-forward "5")
+          (replace-match "FIFTY")
+          (goto-char (point-max))
+          (markdown-table-widget--post-command)
+          (should (= parse-calls 2))
+          (should (= layout-calls 2))
+          (should-not markdown-table-widget--row-edit-table)
+          (let ((rendered (string-join (mtw-test--all-overlay-lines) "\n")))
+            (should (string-search "WIDE_CELL_VALUE" rendered))
+            (should (string-search "FIFTY" rendered)))))
+      (markdown-table-widget-mode -1))))
+
+(ert-deftest mtw-test-reveal-on-point-modes ()
+  "Verify `reveal-on-point' for `table', legacy `t', and `row' modes."
+  ;; 1. `table' symbol behaves like legacy `t'.
+  (dolist (val '(table t))
+    (mtw-test--with-buffer "Top\n| A | B |\n|---|---|\n| 1 | 2 |\nBottom\n" #'text-mode
+      (let ((markdown-table-widget-reveal-on-point val))
+        (markdown-table-widget-mode 1)
+        (should-not markdown-table-widget--revealed-table)
+        (forward-line 1)
+        (markdown-table-widget--post-command)
+        (should markdown-table-widget--revealed-table)
+        (should-not markdown-table-widget--row-edit-table)
+        (goto-char (point-min))
+        (markdown-table-widget--post-command)
+        (should-not markdown-table-widget--revealed-table)
+        (markdown-table-widget-mode -1))))
+  ;; 2. `row' mode: auto-reveals only active row, O(1) switching, toggle suppression.
+  (mtw-test--with-buffer "Top\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\nBottom\n" #'text-mode
+    (let ((markdown-table-widget-reveal-on-point 'row))
+      ;; Start with point already inside row 2 before enabling mode.
+      (goto-char (point-min))
+      (forward-line 3)
+      (markdown-table-widget-mode 1)
+      (should-not markdown-table-widget--revealed-table)
+      (should markdown-table-widget--row-edit-table)
+      (should (equal (mtw-test--covered-row-indices
+                      markdown-table-widget--row-edit-table)
+                     '(0 1 3)))
+      ;; Move out -> restores full widget.
+      (goto-char (point-min))
+      (markdown-table-widget--post-command)
+      (should-not markdown-table-widget--row-edit-table)
+      (should (equal (mtw-test--covered-row-indices
+                      (car markdown-table-widget--tables))
+                     '(0 1 2 3)))
+      ;; Move into header row -> auto-opens header row without pressing `e'.
+      (forward-line 1)
+      (markdown-table-widget--post-command)
+      (should markdown-table-widget--row-edit-table)
+      (should (equal (mtw-test--covered-row-indices
+                      markdown-table-widget--row-edit-table)
+                     '(1 2 3)))
+      ;; Edit header row and call `toggle' -> reconciles and suppresses auto-reveal!
+      (search-forward "A")
+      (replace-match "HEADER_X")
+      (markdown-table-widget-toggle)
+      (should-not markdown-table-widget--row-edit-table)
+      (should markdown-table-widget--suppressed-table)
+      (should (string-search "HEADER_X" (string-join (mtw-test--all-overlay-lines) "\n")))
+      ;; Staying inside table keeps widget rendered (suppressed).
+      (markdown-table-widget--post-command)
+      (should-not markdown-table-widget--row-edit-table)
+      ;; Calling `toggle' again re-opens row-edit mode.
+      (markdown-table-widget-toggle)
+      (should markdown-table-widget--row-edit-table)
+      (should-not markdown-table-widget--suppressed-table)
+      ;; Toggle back to widget, exit table -> suppression clears, re-entry opens row!
+      (markdown-table-widget-toggle)
+      (should markdown-table-widget--suppressed-table)
+      (goto-char (point-min))
+      (markdown-table-widget--post-command)
+      (should-not markdown-table-widget--suppressed-table)
+      (forward-line 3)
+      (markdown-table-widget--post-command)
+      (should markdown-table-widget--row-edit-table)
+      (should (equal (mtw-test--covered-row-indices
+                      markdown-table-widget--row-edit-table)
+                     '(0 1 3)))
+      (markdown-table-widget-mode -1)))
+  ;; 3. Typing a brand-new table from scratch in `row' mode stays full-revealed.
+  (mtw-test--with-buffer "" #'text-mode
+    (let ((markdown-table-widget-reveal-on-point 'row))
+      (markdown-table-widget-mode 1)
+      (insert "| H1 | H2 |\n|---|---|")
+      (markdown-table-widget--flush-dirty-changes (current-buffer))
+      (should markdown-table-widget--revealed-table)
+      (insert "\n| v1 | v2 |\n\nDone")
+      (markdown-table-widget--post-command)
+      (should-not markdown-table-widget--revealed-table)
+      (should-not markdown-table-widget--row-edit-table)
+      (should (= (length markdown-table-widget--tables) 1))
+      (markdown-table-widget-mode -1))))
+
+(ert-deftest mtw-test-row-edit-sticky-header-stays-visible ()
+  "Sticky headers remain visible while editing deep rows in `row' mode."
+  (let ((buf (generate-new-buffer " *mtw-row-sticky*")))
+    (unwind-protect
+        (with-current-buffer buf
+          (let ((markdown-table-widget-enable-in-terminal t)
+                (markdown-table-widget-sticky-header t)
+                (markdown-table-widget-edit-scope 'row))
+            (insert "| ColHeader | Details |\n| --- | --- |\n")
+            (dotimes (i 40)
+              (insert (format "| Row-%d | Val-%d |\n" i i)))
+            (text-mode)
+            (setq-local header-line-format "Prior Header")
+            (set-window-buffer (selected-window) buf)
+            (markdown-table-widget-mode 1)
+            ;; Scroll down so row 15 is at window-start; sticky header activates.
+            (goto-char (point-min))
+            (forward-line 17)
+            (set-window-start (selected-window) (line-beginning-position) t)
+            (forward-line 5) ; row 20
+            (markdown-table-widget--update-sticky-header (selected-window))
+            (should markdown-table-widget--header-line-active)
+            (should (string-search "ColHeader" (markdown-table-widget--eval-header-line)))
+            ;; Enter row-edit mode on deep row 20: sticky header STAYS visible!
+            (markdown-table-widget-edit)
+            (should markdown-table-widget--row-edit-table)
+            (should markdown-table-widget--header-line-active)
+            (should (string-search "ColHeader" (markdown-table-widget--eval-header-line)))
+            ;; Move to row 21 (O(1) swap): sticky header STAYS visible!
+            (forward-line 1)
+            (markdown-table-widget--post-command)
+            (should markdown-table-widget--row-edit-table)
+            (should markdown-table-widget--header-line-active)
+            (should (string-search "ColHeader" (markdown-table-widget--eval-header-line)))
+            ;; Edit row 21 with a wider cell and move to row 22: reconciles & stays visible!
+            (let ((orig-sticky-w (string-width (markdown-table-widget--eval-header-line))))
+              (search-forward "Row-21")
+              (replace-match "MuchWiderRowValue-21")
+              (forward-line 1)
+              (markdown-table-widget--post-command)
+              (should markdown-table-widget--row-edit-table)
+              (should markdown-table-widget--header-line-active)
+              (let ((new-sticky (markdown-table-widget--eval-header-line)))
+                (should (string-search "ColHeader" new-sticky))
+                (should (> (string-width new-sticky) orig-sticky-w))))
+            ;; Upgrading to full-table reveal (`C-u e') hides sticky header & restores prior.
+            (markdown-table-widget-edit '(4))
+            (should markdown-table-widget--revealed-table)
+            (should-not markdown-table-widget--header-line-active)
+            (should (equal header-line-format "Prior Header"))
+            (markdown-table-widget-mode -1)))
+      (kill-buffer buf))))
+
+(ert-deftest mtw-test-row-edit-structural-edits-and-edge-cases ()
+  "Row-edit handles RET new rows, kill/clear, BACKSPACE/C-d merge, split, EOF, relayout, and skip guard."
+  ;; 1. RET to add a new row at bottom + double RET to exit.
+  (mtw-test--with-buffer "Top\n| A | B |\n|---|---|\n| 1 | 2 |\nAfter\n" #'text-mode
+    (let ((markdown-table-widget-edit-scope 'row))
+      (markdown-table-widget-mode 1)
+      (goto-char (point-min))
+      (forward-line 3) ; `| 1 | 2 |'
+      (markdown-table-widget-edit)
+      (end-of-line)
+      (insert "\n")
+      (markdown-table-widget--post-command)
+      (should markdown-table-widget--row-edit-table)
+      (insert "| 3 | 4 |")
+      (markdown-table-widget--post-command)
+      (should markdown-table-widget--row-edit-table)
+      ;; Double RET creates a blank separating line at bottom -> exits & renders!
+      (insert "\n\nNewPara")
+      (markdown-table-widget--post-command)
+      (should-not markdown-table-widget--row-edit-table)
+      (let ((rendered (string-join (mtw-test--all-overlay-lines) "\n")))
+        (should (string-search "3" rendered))
+        (should (string-search "4" rendered)))
+      (markdown-table-widget-mode -1)))
+  ;; 2. `kill-whole-line' reconciles and opens next row; `C-k' keeps blank line open.
+  (mtw-test--with-buffer "Top\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\nAfter\n" #'text-mode
+    (let ((markdown-table-widget-edit-scope 'row))
+      (markdown-table-widget-mode 1)
+      (goto-char (point-min))
+      (forward-line 3) ; `| 1 | 2 |'
+      (markdown-table-widget-edit)
+      ;; `C-k' clears content leaving `\n' -> stays open on blank line.
+      (delete-region (line-beginning-position) (line-end-position))
+      (markdown-table-widget--post-command)
+      (should markdown-table-widget--row-edit-table)
+      (insert "| 10 | 20 |")
+      (markdown-table-widget--post-command)
+      ;; Delete entire row including `\n' -> immediately reconciles and opens `| 3 | 4 |'!
+      (delete-region (line-beginning-position) (1+ (line-end-position)))
+      (markdown-table-widget--post-command)
+      (should markdown-table-widget--row-edit-table)
+      (should (= (length (markdown-table-widget--table-row-ovs
+                          markdown-table-widget--row-edit-table))
+                 3))
+      (should (equal (buffer-substring-no-properties
+                      (line-beginning-position) (line-end-position))
+                     "| 3 | 4 |"))
+      (should (equal (mtw-test--covered-row-indices
+                      markdown-table-widget--row-edit-table)
+                     '(0 1)))
+      (markdown-table-widget-mode -1)))
+  ;; 3. BACKSPACE at bol and C-d at eol merge across covered boundaries -> immediate reconcile.
+  (mtw-test--with-buffer "Top\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\nAfter\n" #'text-mode
+    (let ((markdown-table-widget-edit-scope 'row))
+      (markdown-table-widget-mode 1)
+      (goto-char (point-min))
+      (forward-line 4) ; `| 3 | 4 |'
+      (markdown-table-widget-edit)
+      ;; BACKSPACE at bol deletes previous row's `\n' -> merges row 2 & 3 -> reconciles!
+      (delete-char -1)
+      (markdown-table-widget--post-command)
+      (should markdown-table-widget--row-edit-table)
+      (should (= (length (markdown-table-widget--table-row-ovs
+                          markdown-table-widget--row-edit-table))
+                 3))
+      (markdown-table-widget-mode -1)))
+  (mtw-test--with-buffer "Top\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\nAfter\n" #'text-mode
+    (let ((markdown-table-widget-edit-scope 'row))
+      (markdown-table-widget-mode 1)
+      (goto-char (point-min))
+      (forward-line 3) ; `| 1 | 2 |'
+      (markdown-table-widget-edit)
+      ;; C-d at eol deletes active row's `\n' -> merges with covered row below -> reconciles!
+      (end-of-line)
+      (delete-char 1)
+      (markdown-table-widget--post-command)
+      (should markdown-table-widget--row-edit-table)
+      (should (= (length (markdown-table-widget--table-row-ovs
+                          markdown-table-widget--row-edit-table))
+                 3))
+      (markdown-table-widget-mode -1)))
+  ;; 4. Breaking delimiter in row-edit mode cleans up table on leave; splitting creates 2 tables.
+  (mtw-test--with-buffer "Top\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\nAfter\n" #'text-mode
+    (let ((markdown-table-widget-edit-scope 'row))
+      (markdown-table-widget-mode 1)
+      (goto-char (point-min))
+      (forward-line 2) ; delimiter
+      (markdown-table-widget-edit)
+      (delete-region (line-beginning-position) (line-end-position))
+      (insert "broken")
+      (forward-line 1)
+      (markdown-table-widget--post-command)
+      (should-not markdown-table-widget--row-edit-table)
+      (should (null markdown-table-widget--tables))
+      (markdown-table-widget-mode -1)))
+  (mtw-test--with-buffer "Top\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\nAfter\n" #'text-mode
+    (let ((markdown-table-widget-edit-scope 'row))
+      (markdown-table-widget-mode 1)
+      (goto-char (point-min))
+      (forward-line 3) ; `| 1 | 2 |'
+      (markdown-table-widget-edit)
+      (end-of-line)
+      (insert "\n\n| X | Y |\n|---|---|")
+      (goto-char (point-min))
+      (markdown-table-widget--post-command)
+      (should-not markdown-table-widget--row-edit-table)
+      (should (= (length markdown-table-widget--tables) 2))
+      (markdown-table-widget-mode -1)))
+  ;; 5. EOF without trailing newline: extend at `eobp', add row, double RET exits.
+  (mtw-test--with-buffer "| A | B |\n|---|---|\n| 1 | 2 |" #'text-mode
+    (let ((markdown-table-widget-edit-scope 'row))
+      (markdown-table-widget-mode 1)
+      (goto-char (point-max))
+      (markdown-table-widget-edit)
+      (goto-char (point-max))
+      (insert " ")
+      (markdown-table-widget--post-command)
+      (should markdown-table-widget--row-edit-table)
+      (insert "\n| 3 | 4 |")
+      (markdown-table-widget--post-command)
+      (should markdown-table-widget--row-edit-table)
+      (insert "\n\nTail")
+      (markdown-table-widget--post-command)
+      (should-not markdown-table-widget--row-edit-table)
+      (should (string-search "3" (string-join (mtw-test--all-overlay-lines) "\n")))
+      (markdown-table-widget-mode -1)))
+  ;; 6. Adjacent edit flush & relayout (`--render-buffer t t`) preserve row-edit mode.
+  (mtw-test--with-buffer "Top\n\n| A | B |\n|---|---|\n| 1 | 2 |\nBottom\n" #'text-mode
+    (let ((markdown-table-widget-edit-scope 'row))
+      (markdown-table-widget-mode 1)
+      (goto-char (point-min))
+      (forward-line 4) ; `| 1 | 2 |'
+      (markdown-table-widget-edit)
+      (save-excursion
+        (goto-char 5)
+        (insert "x"))
+      (markdown-table-widget--flush-dirty-changes (current-buffer))
+      (should markdown-table-widget--row-edit-table)
+      (should (equal (mtw-test--covered-row-indices
+                      markdown-table-widget--row-edit-table)
+                     '(0 1)))
+      (markdown-table-widget--render-buffer t t)
+      (should markdown-table-widget--row-edit-table)
+      (should (equal (mtw-test--covered-row-indices
+                      markdown-table-widget--row-edit-table)
+                     '(0 1)))
+      (markdown-table-widget-mode -1)))
+  ;; 7. Downward skip-guard from uncovered row across multi-line covered last row.
+  (mtw-test--with-buffer "Top\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\nBelow\n" #'text-mode
+    (let ((markdown-table-widget-edit-scope 'row))
+      (markdown-table-widget-mode 1)
+      (let* ((tbl (car markdown-table-widget--tables))
+             (ovs (markdown-table-widget--table-row-ovs tbl))
+             (r1-beg (overlay-start (nth 2 ovs)))
+             (r2-beg (overlay-start (nth 3 ovs)))
+             (below-beg (overlay-end (nth 3 ovs))))
+        (goto-char r1-beg)
+        (markdown-table-widget-edit)
+        ;; Simulate `vertical-motion' jumping over multi-line covered row 3 onto Below.
+        (markdown-table-widget--pre-command)
+        (goto-char (+ below-beg 2))
+        (let ((this-command 'next-line)
+              (last-prefix-arg nil))
+          (markdown-table-widget--post-command))
+        ;; Must land on row 3 (`r2-beg') and uncover row 3 instead of exiting!
+        (should (= (point) r2-beg))
+        (should (eq markdown-table-widget--row-edit-table tbl))
+        (should (equal (mtw-test--covered-row-indices tbl) '(0 1 2))))
+      (markdown-table-widget-mode -1))))
+
+(ert-deftest mtw-test-row-edit-isearch-and-multi-table ()
+  "Verify `isearch' with `row' edit scope, active row-edit, and dirty table handoff."
+  ;; 1. `isearch' with `edit-scope' = `row': C-g restores, RET opens matched row only.
+  (mtw-test--with-buffer
+      "| A | B |\n|---|---|\n| alpha | one |\n| needle | two |\n"
+      #'text-mode
+    (let ((markdown-table-widget-edit-scope 'row))
+      (markdown-table-widget-mode 1)
+      (let* ((tbl (car markdown-table-widget--tables))
+             (ov3 (nth 3 (markdown-table-widget--table-row-ovs tbl))))
+        (goto-char (overlay-start ov3))
+        (search-forward "needle")
+        (let ((isearch-other-end (match-beginning 0)))
+          (markdown-table-widget--isearch-update-post))
+        (should-not (overlay-get ov3 'display))
+        ;; Quit restores row 3 cleanly.
+        (let ((isearch-mode-end-hook-quit t))
+          (markdown-table-widget--isearch-end))
+        (should (overlay-get ov3 'display))
+        (should-not markdown-table-widget--row-edit-table)
+        ;; Accept enters row-edit on row 3 only and clears `isearch-hidden'.
+        (let ((isearch-other-end (match-beginning 0)))
+          (markdown-table-widget--isearch-update-post)
+          (let ((isearch-mode-end-hook-quit nil))
+            (markdown-table-widget--isearch-end)))
+        (should (eq markdown-table-widget--row-edit-table tbl))
+        (should-not (markdown-table-widget--table-revealed-p tbl))
+        (should (equal (mtw-test--covered-row-indices tbl) '(0 1 2)))
+        (should-not (overlay-get ov3 'markdown-table-widget-isearch-hidden))
+        ;; Starting another `isearch' from row 3 into row 2 and quitting keeps row 3 open!
+        (let ((ov2 (nth 2 (markdown-table-widget--table-row-ovs tbl))))
+          (goto-char (overlay-start ov2))
+          (search-forward "alpha")
+          (let ((isearch-other-end (match-beginning 0)))
+            (markdown-table-widget--isearch-update-post))
+          (should-not (overlay-get ov2 'display))
+          (let ((isearch-mode-end-hook-quit t))
+            (markdown-table-widget--isearch-end))
+          (should (overlay-get ov2 'display))
+          (should-not (overlay-get ov3 'display))
+          (should (equal (mtw-test--covered-row-indices tbl) '(0 1 2)))))
+      (markdown-table-widget-mode -1)))
+  ;; 2. Active `isearch-mode' does not trigger `reveal-on-point' = `row'.
+  (mtw-test--with-buffer "Top\n| A | B |\n|---|---|\n| needle | hay |\n" #'text-mode
+    (let ((markdown-table-widget-reveal-on-point 'row))
+      (markdown-table-widget-mode 1)
+      (let ((isearch-mode t))
+        (search-forward "needle")
+        (markdown-table-widget--post-command)
+        (should-not markdown-table-widget--row-edit-table)
+        (should-not markdown-table-widget--revealed-table))
+      (markdown-table-widget-mode -1)))
+  ;; 3. Jumping from dirty row-edit Table 1 directly to Table 2 via `isearch' reconciles Table 1.
+  (mtw-test--with-buffer
+      "| A | B |\n|---|---|\n| old | 2 |\n\n| X | Y |\n|---|---|\n| target | 9 |\n"
+      #'text-mode
+    (let ((markdown-table-widget-edit-scope 'row))
+      (markdown-table-widget-mode 1)
+      (let ((tbl1 (nth 0 markdown-table-widget--tables))
+            (tbl2 (nth 1 markdown-table-widget--tables)))
+        (goto-char (overlay-start (nth 2 (markdown-table-widget--table-row-ovs tbl1))))
+        (markdown-table-widget-edit)
+        (search-forward "old")
+        (replace-match "UPDATED_T1")
+        ;; Accept `isearch' match directly inside Table 2.
+        (let ((ov-t2 (nth 2 (markdown-table-widget--table-row-ovs tbl2))))
+          (goto-char (overlay-start ov-t2))
+          (search-forward "target")
+          (let ((isearch-other-end (match-beginning 0)))
+            (markdown-table-widget--isearch-update-post)
+            (let ((isearch-mode-end-hook-quit nil))
+              (markdown-table-widget--isearch-end))))
+        ;; Table 1 must be reconciled with UPDATED_T1; Table 2 is in row-edit!
+        (should markdown-table-widget--row-edit-table)
+        (should (string-search "UPDATED_T1"
+                               (string-join (mtw-test--all-overlay-lines) "\n"))))
+      (markdown-table-widget-mode -1))))
+
+(ert-deftest mtw-test-overlay-priority-customization ()
+  "Verify `markdown-table-widget-overlay-priority' default and customization."
+  (should (= markdown-table-widget-overlay-priority 60))
+  (let ((doc (substitute-command-keys
+              (documentation-property 'markdown-table-widget-overlay-priority
+                                      'variable-documentation))))
+    (should (string-search "1000" doc))
+    (should-not (string-search "’’" doc)))
+  (mtw-test--with-buffer "| A | B |\n|---|---|\n| 1 | 2 |\n" #'text-mode
+    (markdown-table-widget-mode 1)
+    (let ((tbl (car markdown-table-widget--tables)))
+      (should (= (overlay-get (markdown-table-widget--table-keymap-ov tbl) 'priority) 60))
+      (dolist (ov (markdown-table-widget--table-row-ovs tbl))
+        (should (= (overlay-get ov 'priority) 60))))
+    (let ((markdown-table-widget-overlay-priority 125))
+      (markdown-table-widget-refresh)
+      (let ((tbl (car markdown-table-widget--tables)))
+        (should (= (overlay-get (markdown-table-widget--table-keymap-ov tbl) 'priority) 125))
+        (dolist (ov (markdown-table-widget--table-row-ovs tbl))
+          (should (= (overlay-get ov 'priority) 125)))))
+    (markdown-table-widget-mode -1)))
+
+(ert-deftest mtw-test-row-edit-undo-clears-stale-dirty-timer ()
+  "Reconciling after cross-row `undo' clears stale `dirty-region' and timer."
+  (mtw-test--with-buffer
+      "Top\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |\nBottom\n"
+      #'text-mode
+    (let ((markdown-table-widget-edit-scope 'row))
+      (markdown-table-widget-mode 1)
+      (buffer-enable-undo)
+      (setq buffer-undo-list nil)
+      ;; Edit row 2 (`| 1 | 2 |' -> `| ONE | 2 |') and move to row 3 to reconcile.
+      (goto-char (point-min))
+      (forward-line 3)
+      (markdown-table-widget-edit)
+      (undo-boundary)
+      (search-forward "1")
+      (replace-match "ONE")
+      (undo-boundary)
+      (forward-line 1)
+      (markdown-table-widget--post-command)
+      (should markdown-table-widget--row-edit-table)
+      (should-not markdown-table-widget--dirty-region)
+      ;; Undo from row 3 modifies covered row 2 and moves point back to row 2.
+      (undo)
+      (markdown-table-widget--post-command)
+      ;; `post-command' reconciled the table and must have cleared dirty-region/timer!
+      (should markdown-table-widget--row-edit-table)
+      (should-not markdown-table-widget--dirty-region)
+      (should-not markdown-table-widget--change-timer)
+      ;; Move to delimiter row and temporarily break it mid-edit; no stale flush fires.
+      (forward-line -1)
+      (markdown-table-widget--post-command)
+      (delete-region (line-beginning-position) (line-end-position))
+      (insert "broken")
+      (markdown-table-widget--post-command)
+      (should-not markdown-table-widget--dirty-region)
+      (should (= (length markdown-table-widget--tables) 1))
+      (should markdown-table-widget--row-edit-table)
+      (markdown-table-widget-mode -1))))
+
+(ert-deftest mtw-test-row-edit-strict-o1-motion-lookup ()
+  "Unmodified row-edit `next-line'/`previous-line' does zero linear scans."
+  (mtw-test--with-buffer
+      (concat "| H1 | H2 |\n|---|---|\n"
+              (mapconcat (lambda (i) (format "| R%03d | V%03d |\n" i i))
+                         (number-sequence 1 200) ""))
+      #'text-mode
+    (let ((markdown-table-widget-edit-scope 'row))
+      (markdown-table-widget-mode 1)
+      (let* ((tbl (car markdown-table-widget--tables))
+             (ovs (markdown-table-widget--table-row-ovs tbl)))
+        ;; Verify row indices are stored on every row overlay for O(1) lookup.
+        (should (= (overlay-get (nth 0 ovs) 'markdown-table-widget-row-index) 0))
+        (should (= (overlay-get (nth 150 ovs) 'markdown-table-widget-row-index) 150))
+        (should (equal (markdown-table-widget--row-overlay-at
+                        tbl (overlay-start (nth 150 ovs)))
+                       (cons 150 (nth 150 ovs))))
+        ;; Enter row-edit at row 150 and move across 20 rows via `next-line'/`previous-line'.
+        (goto-char (overlay-start (nth 150 ovs)))
+        (markdown-table-widget-edit)
+        (let ((row-at-calls 0)
+              (orig-row-at (symbol-function 'markdown-table-widget--row-overlay-at)))
+          (cl-letf (((symbol-function 'markdown-table-widget--row-overlay-at)
+                     (lambda (&rest args)
+                       (setq row-at-calls (1+ row-at-calls))
+                       (apply orig-row-at args))))
+            (dotimes (_ 10)
+              (markdown-table-widget--pre-command)
+              (forward-line 1)
+              (let ((this-command 'next-line))
+                (markdown-table-widget--post-command)))
+            (dotimes (_ 10)
+              (markdown-table-widget--pre-command)
+              (forward-line -1)
+              (let ((this-command 'previous-line))
+                (markdown-table-widget--post-command))))
+          ;; Uncovered rows in row-edit mode must never call `--row-overlay-at'.
+          (should (= row-at-calls 0))))
+      (markdown-table-widget-mode -1))))
+
+(ert-deftest mtw-test-row-edit-reconcile-and-relayout-preservation ()
+  "Preserve row-edit, suppression, and trailing new-row line across reconcile/relayout."
+  ;; 1. Adjacent edit must not clobber explicit row-edit when `reveal-on-point' is `table'.
+  (mtw-test--with-buffer "Top\n\n| A | B |\n|---|---|\n| 1 | 2 |\nBottom\n" #'text-mode
+    (let ((markdown-table-widget-reveal-on-point 'table)
+          (markdown-table-widget-edit-scope 'table))
+      (markdown-table-widget-mode 1)
+      (goto-char (point-min))
+      (forward-line 4) ; `| 1 | 2 |'
+      (markdown-table-widget--post-command)
+      (should markdown-table-widget--revealed-table)
+      (markdown-table-widget-edit '(4)) ; downgrade to row-edit
+      (should markdown-table-widget--row-edit-table)
+      (should-not markdown-table-widget--revealed-table)
+      (save-excursion (goto-char 5) (insert "x"))
+      (markdown-table-widget--flush-dirty-changes (current-buffer))
+      (should markdown-table-widget--row-edit-table)
+      (should-not markdown-table-widget--revealed-table)
+      (markdown-table-widget-mode -1)))
+  ;; 2. Adjacent edit must not drop `suppressed-table' when `reveal-on-point' is `row'.
+  (mtw-test--with-buffer "Top\n\n| A | B |\n|---|---|\n| 1 | 2 |\nBottom\n" #'text-mode
+    (let ((markdown-table-widget-reveal-on-point 'row))
+      (markdown-table-widget-mode 1)
+      (goto-char (point-min))
+      (forward-line 4)
+      (markdown-table-widget--post-command)
+      (should markdown-table-widget--row-edit-table)
+      (markdown-table-widget-toggle) ; collapse and suppress auto-reveal
+      (should-not markdown-table-widget--row-edit-table)
+      (should markdown-table-widget--suppressed-table)
+      (save-excursion (goto-char 5) (insert "y"))
+      (markdown-table-widget--flush-dirty-changes (current-buffer))
+      (should-not markdown-table-widget--row-edit-table)
+      (should markdown-table-widget--suppressed-table)
+      (markdown-table-widget-mode -1)))
+  ;; 3. Relayout and adjacent reconcile preserve newly opened blank line below last row.
+  (mtw-test--with-buffer "Top\n\n| A | B |\n|---|---|\n| 1 | 2 |\nAfter\n" #'text-mode
+    (let ((markdown-table-widget-edit-scope 'row))
+      (markdown-table-widget-mode 1)
+      (goto-char (point-min))
+      (forward-line 4) ; `| 1 | 2 |'
+      (markdown-table-widget-edit)
+      (end-of-line)
+      (insert "\n")
+      (markdown-table-widget--post-command)
+      (should markdown-table-widget--row-edit-table)
+      ;; Window relayout (`--render-buffer t t') keeps row-edit open on blank line!
+      (markdown-table-widget--render-buffer t t)
+      (should markdown-table-widget--row-edit-table)
+      (should (markdown-table-widget--point-still-in-active-row-p
+               markdown-table-widget--row-edit-table (point)))
+      ;; Adjacent edit flush (`--reconcile-region') also keeps row-edit open!
+      (save-excursion (goto-char 5) (insert "z"))
+      (markdown-table-widget--flush-dirty-changes (current-buffer))
+      (should markdown-table-widget--row-edit-table)
+      (should-not markdown-table-widget--revealed-table)
+      ;; Typing the new row and leaving renders it cleanly.
+      (insert "| 3 | 4 |")
+      (goto-char (point-min))
+      (markdown-table-widget--post-command)
+      (should-not markdown-table-widget--row-edit-table)
+      (should (string-search "3" (string-join (mtw-test--all-overlay-lines) "\n")))
+      (markdown-table-widget-mode -1)))
+  ;; 4. `markdown-table-widget-edit' flushes pending dirty edits without spurious full-reveal.
+  (mtw-test--with-buffer "Top\n| A | B |\n|---|---|\n| 1 | 2 |\nAfter\n" #'text-mode
+    (let ((markdown-table-widget-edit-scope 'row))
+      (markdown-table-widget-mode 1)
+      (goto-char (point-min))
+      (forward-line 3) ; `| 1 | 2 |'
+      ;; Programmatic edit schedules dirty-region on the table before `e' runs.
+      (save-excursion
+        (search-forward "1")
+        (replace-match "EXT"))
+      (should markdown-table-widget--dirty-region)
+      (markdown-table-widget-edit)
+      (should-not markdown-table-widget--dirty-region)
+      (should markdown-table-widget--row-edit-table)
+      (should-not markdown-table-widget--revealed-table)
+      (markdown-table-widget-mode -1))))
+
+(ert-deftest mtw-test-row-edit-sticky-header-appended-rows ()
+  "Sticky header stays visible when appending rows past original last row in row-edit."
+  (let ((buf (generate-new-buffer " *mtw-row-sticky-append*")))
+    (unwind-protect
+        (with-current-buffer buf
+          (let ((markdown-table-widget-enable-in-terminal t)
+                (markdown-table-widget-sticky-header t)
+                (markdown-table-widget-edit-scope 'row))
+            (insert "| StickyH | Val |\n|---|---|\n")
+            (dotimes (i 25)
+              (insert (format "| R%02d | V%02d |\n" i i)))
+            (text-mode)
+            (set-window-buffer (selected-window) buf)
+            (markdown-table-widget-mode 1)
+            (goto-char (point-min))
+            (forward-line 26) ; last row R24
+            (markdown-table-widget-edit)
+            (end-of-line)
+            (dotimes (i 12)
+              (insert (format "\n| NEW%02d | NV%02d |" i i)))
+            ;; Scroll window-start onto NEW06 (past original last-row-bol-marker!).
+            (save-excursion
+              (forward-line -5)
+              (set-window-start (selected-window) (line-beginning-position) t))
+            (markdown-table-widget--update-sticky-header (selected-window))
+            (should markdown-table-widget--header-line-active)
+            (should (string-search "StickyH" (markdown-table-widget--eval-header-line)))
+            ;; Scrolling completely past table end still deactivates sticky header.
+            (let ((bounds (markdown-table-widget--table-bounds
+                           markdown-table-widget--row-edit-table)))
+              (set-window-start (selected-window) (cdr bounds) t)
+              (markdown-table-widget--update-sticky-header (selected-window))
+              (should-not markdown-table-widget--header-line-active))
+            (markdown-table-widget-mode -1)))
+      (kill-buffer buf))))
+
 (provide 'markdown-table-widget-test)
 ;;; markdown-table-widget-test.el ends here

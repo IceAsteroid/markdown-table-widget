@@ -48,9 +48,10 @@
 ;; - Non-destructive overlay rendering (`before-string' + per-row `display');
 ;;   raw Markdown buffer text is never altered.
 ;; - Row-by-row navigation; press `e' (`markdown-table-widget-edit') on any
-;;   row to reveal and edit the raw table source, and move point away to
-;;   re-render automatically (or set `markdown-table-widget-reveal-on-point'
-;;   to auto-reveal whenever point enters a table).
+;;   row to reveal and edit the raw table source (entire table or single row
+;;   via `markdown-table-widget-edit-scope' and `C-u e'), and move point away
+;;   to re-render automatically (or set `markdown-table-widget-reveal-on-point'
+;;   to `'table' or `'row' to auto-reveal when point enters a table).
 ;; - Sticky headers in `header-line-format' when scrolling through tall tables.
 ;; - Seamless `isearch' integration.
 ;; - Tree-sitter fast path in `markdown-ts-mode' plus a linear-time GFM
@@ -117,11 +118,42 @@ Zero or negative values perform immediate relayout."
   :type 'number
   :group 'markdown-table-widget)
 
+(defcustom markdown-table-widget-edit-scope 'table
+  "Default scope revealed by `markdown-table-widget-edit' (`e').
+When `table' (the default), pressing `e' reveals the entire table as raw
+Markdown (`org-table-widget' style), and `C-u e' enters row-level edit
+mode for only the current row.
+When `row', pressing `e' enters row-level edit mode where only the row
+under point opens as raw Markdown; moving to another row inside the
+table re-renders the previous row and opens the new one, and moving
+outside the table restores normal widget browsing.  In `row' mode,
+`C-u e' reveals the entire table."
+  :type '(choice (const :tag "Entire table" table)
+                 (const :tag "Current row only" row))
+  :group 'markdown-table-widget)
+
 (defcustom markdown-table-widget-reveal-on-point nil
-  "When non-nil, automatically reveal raw table source when point enters it.
+  "How to automatically reveal raw Markdown source when point enters a table.
 When nil, point steps row-by-row through the rendered widget and pressing
-`e' (`markdown-table-widget-edit') reveals the source for editing."
-  :type 'boolean
+`e' (`markdown-table-widget-edit') reveals the source for editing.
+When `table' (or t for backward compatibility), entering a table
+automatically reveals the entire table as raw Markdown.
+When `row', entering a table automatically reveals only the active row
+under point without needing to press `e'; moving between rows swaps
+which row is open, and moving out of the table restores the full widget."
+  :type '(choice (const :tag "Off (use `e' to edit)" nil)
+                 (const :tag "Current row only" row)
+                 (const :tag "Entire table" table)
+                 (const :tag "Entire table (legacy t)" t))
+  :group 'markdown-table-widget)
+
+(defcustom markdown-table-widget-overlay-priority 60
+  "Priority assigned to `markdown-table-widget' overlays.
+Keep this value above typical decoration overlays (such as
+`markdown-ts-appear' or `hl-line') so table widgets render cleanly on
+top, and below the `isearch' overlay priority (1000) so interactive
+search highlights remain visible."
+  :type 'integer
   :group 'markdown-table-widget)
 
 (defcustom markdown-table-widget-sticky-header t
@@ -197,7 +229,7 @@ without a trailing newline; this filter closes that boundary cleanly."
              (not (bobp))
              (not (bound-and-true-p isearch-mode))
              (let ((tbl (markdown-table-widget--table-at-pos (point))))
-               (and tbl (not (markdown-table-widget--table-revealed-p tbl)))))
+               (and tbl (not (markdown-table-widget--table-editing-p tbl)))))
     (or (lookup-key markdown-table-widget-map (kbd "e"))
         #'markdown-table-widget-edit)))
 
@@ -209,9 +241,6 @@ without a trailing newline; this filter closes that boundary cleanly."
 ;;; Internal state & data structures
 
 (defvar markdown-table-widget-mode)
-
-(defconst markdown-table-widget--overlay-priority 60
-  "Priority for `markdown-table-widget' overlays.")
 
 (cl-defstruct (markdown-table-widget--table
                (:constructor markdown-table-widget--table-create)
@@ -225,13 +254,22 @@ without a trailing newline; this filter closes that boundary cleanly."
   sticky-header       ; Default single-line sticky header string.
   sticky-data         ; Pre-measured geometry plist for per-window sticky header.
   (has-data-rows-p nil)
-  (revealed-p nil))
+  (revealed-p nil)          ; Non-nil when full table is revealed (overlays deleted).
+  (row-edit-p nil)          ; Non-nil when table is in row-level edit mode.
+  (active-row-ov nil)       ; Currently uncovered row overlay in row-edit mode.
+  (active-row-start-marker nil) ; Marker at start of active row (insertion-type nil).
+  (active-row-end-marker nil)   ; Marker at end of active row (nil if NL, t if EOF).
+  (active-row-has-nl-p nil)     ; Non-nil if active row ends with a newline.
+  (active-row-dirty-p nil))     ; Non-nil if edits occurred while in row-edit mode.
 
 (defvar-local markdown-table-widget--tables nil
   "List of `markdown-table-widget--table' structs in the current buffer.")
 
 (defvar-local markdown-table-widget--revealed-table nil
-  "Currently revealed `markdown-table-widget--table' awaiting point exit, or nil.")
+  "Currently full-revealed `markdown-table-widget--table' awaiting exit, or nil.")
+
+(defvar-local markdown-table-widget--row-edit-table nil
+  "Currently row-edited `markdown-table-widget--table', or nil.")
 
 (defvar-local markdown-table-widget--suppressed-table nil
   "Table whose auto-reveal is suppressed until point leaves it.")
@@ -337,6 +375,68 @@ Optional WINDOW specifies the window used to measure line-number width."
 
 ;;; Table record lifecycle helpers
 
+(defun markdown-table-widget--reveal-on-point-mode ()
+  "Return normalized auto-reveal mode: nil, `row', or `table'."
+  (pcase markdown-table-widget-reveal-on-point
+    ('nil nil)
+    ('row 'row)
+    (_ 'table)))
+
+(defun markdown-table-widget--table-editing-p (tbl)
+  "Return non-nil if TBL is currently revealed (full table or row-edit)."
+  (or (markdown-table-widget--table-revealed-p tbl)
+      (markdown-table-widget--table-row-edit-p tbl)))
+
+(defun markdown-table-widget--row-overlay-covered-p (ov)
+  "Return non-nil if row overlay OV is live and currently displaying a widget."
+  (and ov
+       (overlay-buffer ov)
+       (not (overlay-get ov 'markdown-table-widget-row-uncovered))))
+
+(defun markdown-table-widget--uncover-row-overlay (ov)
+  "Hide widget display properties on row overlay OV to reveal raw source."
+  (when (and ov (overlay-buffer ov)
+             (not (overlay-get ov 'markdown-table-widget-row-uncovered)))
+    (overlay-put ov 'markdown-table-widget-row-uncovered t)
+    (overlay-put ov 'display nil)
+    (overlay-put ov 'before-string nil)))
+
+(defun markdown-table-widget--cover-row-overlay (ov)
+  "Restore cached widget display properties on row overlay OV."
+  (when (and ov (overlay-buffer ov)
+             (overlay-get ov 'markdown-table-widget-row-uncovered))
+    (overlay-put ov 'markdown-table-widget-row-uncovered nil)
+    (unless (overlay-get ov 'markdown-table-widget-isearch-hidden)
+      (overlay-put ov 'display
+                   (overlay-get ov 'markdown-table-widget-orig-display))
+      (overlay-put ov 'before-string
+                   (overlay-get ov 'markdown-table-widget-orig-before)))))
+
+(defun markdown-table-widget--set-table-keymap-enabled (tbl enabled)
+  "Enable or disable the widget keymap on TBL according to ENABLED."
+  (when-let* ((kov (markdown-table-widget--table-keymap-ov tbl)))
+    (when (overlay-buffer kov)
+      (overlay-put kov 'keymap (when enabled markdown-table-widget-map)))))
+
+(defun markdown-table-widget--release-active-row-markers (tbl)
+  "Release active-row boundary markers owned by TBL."
+  (dolist (m (list (markdown-table-widget--table-active-row-start-marker tbl)
+                   (markdown-table-widget--table-active-row-end-marker tbl)))
+    (when (markerp m)
+      (set-marker m nil)))
+  (setf (markdown-table-widget--table-active-row-start-marker tbl) nil
+        (markdown-table-widget--table-active-row-end-marker tbl) nil
+        (markdown-table-widget--table-active-row-has-nl-p tbl) nil))
+
+(defun markdown-table-widget--clear-row-edit-state (tbl)
+  "Clear row-edit bookkeeping and markers on TBL without touching overlays."
+  (markdown-table-widget--release-active-row-markers tbl)
+  (setf (markdown-table-widget--table-row-edit-p tbl) nil
+        (markdown-table-widget--table-active-row-ov tbl) nil
+        (markdown-table-widget--table-active-row-dirty-p tbl) nil)
+  (when (eq markdown-table-widget--row-edit-table tbl)
+    (setq markdown-table-widget--row-edit-table nil)))
+
 (defun markdown-table-widget--delete-table-overlays (tbl)
   "Delete all overlays belonging to TBL without freeing its markers."
   (when-let* ((kov (markdown-table-widget--table-keymap-ov tbl)))
@@ -350,6 +450,7 @@ Optional WINDOW specifies the window used to measure line-number width."
 
 (defun markdown-table-widget--destroy-table (tbl)
   "Delete all overlays and release all markers owned by TBL."
+  (markdown-table-widget--clear-row-edit-state tbl)
   (markdown-table-widget--delete-table-overlays tbl)
   (dolist (m (list (markdown-table-widget--table-start-marker tbl)
                    (markdown-table-widget--table-end-marker tbl)
@@ -371,6 +472,7 @@ Optional WINDOW specifies the window used to measure line-number width."
     (markdown-table-widget--destroy-table tbl))
   (setq markdown-table-widget--tables nil
         markdown-table-widget--revealed-table nil
+        markdown-table-widget--row-edit-table nil
         markdown-table-widget--suppressed-table nil
         markdown-table-widget--isearch-temp-ov nil)
   ;; Defensive sweep for any orphaned overlays.
@@ -408,39 +510,70 @@ Optional WINDOW specifies the window used to measure line-number width."
                    (and (<= (car b) pos) (<= pos (cdr b)))))
                markdown-table-widget--tables)))
 
+(defun markdown-table-widget--row-overlay-only-at (tbl pos)
+  "Return the row overlay of TBL covering POS in O(1), or nil."
+  (or
+   (cl-find-if (lambda (ov)
+                 (and (eq (overlay-get ov 'markdown-table-widget-table) tbl)
+                      (eq (overlay-get ov 'markdown-table-widget-role) 'row)))
+               (overlays-at pos))
+   (when (and (> pos (point-min))
+              (= pos (point-max))
+              (not (eq (char-before pos) ?\n)))
+     (cl-find-if (lambda (ov)
+                   (and (eq (overlay-get ov 'markdown-table-widget-table) tbl)
+                        (eq (overlay-get ov 'markdown-table-widget-role) 'row)
+                        (= (overlay-end ov) pos)))
+                 (overlays-at (1- pos))))))
+
 ;;; Isearch integration
 
 (defun markdown-table-widget--isearch-open (ov)
-  "Permanently reveal the table owning OV when `isearch' exits on a match."
-  (when-let* ((tbl (overlay-get ov 'markdown-table-widget-table)))
+  "Reveal the table or row owning OV when `isearch' exits on a match."
+  (when-let* ((tbl (and ov (overlay-buffer ov)
+                        (overlay-get ov 'markdown-table-widget-table))))
     (unless (markdown-table-widget--table-revealed-p tbl)
-      (markdown-table-widget--reveal-table tbl nil))))
+      (let ((target-pos (if (and (<= (overlay-start ov) (point))
+                                 (<= (point) (overlay-end ov)))
+                            (point)
+                          (overlay-start ov))))
+        (cond
+         ((markdown-table-widget--table-row-edit-p tbl)
+          (if (markdown-table-widget--table-active-row-dirty-p tbl)
+              (let ((b (markdown-table-widget--table-bounds tbl)))
+                (markdown-table-widget--clear-row-edit-state tbl)
+                (when b
+                  (markdown-table-widget--reconcile-region (car b) (cdr b) nil))
+                (when-let* ((new-tbl (markdown-table-widget--table-at-pos target-pos)))
+                  (unless (markdown-table-widget--table-editing-p new-tbl)
+                    (markdown-table-widget--enter-row-edit new-tbl target-pos nil))))
+            (markdown-table-widget--switch-active-row tbl target-pos)))
+         ((or (eq markdown-table-widget-edit-scope 'row)
+              (eq (markdown-table-widget--reveal-on-point-mode) 'row))
+          (markdown-table-widget--enter-row-edit tbl target-pos nil))
+         (t
+          (markdown-table-widget--reveal-table tbl nil)))))))
 
 (defun markdown-table-widget--isearch-open-temporary (ov hide-p)
   "Temporarily reveal or re-hide OV during `isearch' stepping.
 When HIDE-P is nil, temporarily expose the source text; when non-nil,
-restore the widget display."
-  (when (overlay-buffer ov)
+restore the widget display unless OV is uncovered for row editing."
+  (when (and ov (overlay-buffer ov))
     (if hide-p
         (when (overlay-get ov 'markdown-table-widget-isearch-hidden)
-          (overlay-put ov 'display
-                       (overlay-get ov 'markdown-table-widget-saved-display))
-          (overlay-put ov 'before-string
-                       (overlay-get ov 'markdown-table-widget-saved-before))
-          (overlay-put ov 'markdown-table-widget-saved-display nil)
-          (overlay-put ov 'markdown-table-widget-saved-before nil)
-          (overlay-put ov 'markdown-table-widget-isearch-hidden nil))
+          (overlay-put ov 'markdown-table-widget-isearch-hidden nil)
+          (unless (overlay-get ov 'markdown-table-widget-row-uncovered)
+            (overlay-put ov 'display
+                         (overlay-get ov 'markdown-table-widget-orig-display))
+            (overlay-put ov 'before-string
+                         (overlay-get ov 'markdown-table-widget-orig-before))))
       (unless (overlay-get ov 'markdown-table-widget-isearch-hidden)
-        (overlay-put ov 'markdown-table-widget-saved-display
-                     (overlay-get ov 'display))
-        (overlay-put ov 'markdown-table-widget-saved-before
-                     (overlay-get ov 'before-string))
         (overlay-put ov 'markdown-table-widget-isearch-hidden t)
         (overlay-put ov 'display nil)
         (overlay-put ov 'before-string nil)))))
 
 (defun markdown-table-widget--isearch-row-overlay-for-match ()
-  "Return the rendered row overlay covering the current `isearch' match, or nil."
+  "Return the covered row overlay for the current `isearch' match, or nil."
   (let* ((pt (point))
          (other (bound-and-true-p isearch-other-end))
          (pos (if (and (integerp other) (< other pt))
@@ -448,7 +581,9 @@ restore the widget display."
                 pt))
          (tbl (markdown-table-widget--table-at-pos pos)))
     (when (and tbl (not (markdown-table-widget--table-revealed-p tbl)))
-      (cdr (markdown-table-widget--row-overlay-at tbl pos)))))
+      (let ((ov (markdown-table-widget--row-overlay-only-at tbl pos)))
+        (when (markdown-table-widget--row-overlay-covered-p ov)
+          ov)))))
 
 (defun markdown-table-widget--isearch-update-post ()
   "Temporarily uncover a rendered row overlay when `isearch' lands inside it."
@@ -478,18 +613,23 @@ restore the widget display."
           (when (and prev (not (eq prev ov)))
             (markdown-table-widget--isearch-open-temporary prev t))
           (when ov
-            (markdown-table-widget--isearch-open ov)))))))
+            (markdown-table-widget--isearch-open ov)
+            ;; Clear `isearch-hidden' on `ov' cleanly without re-covering it
+            ;; if `--isearch-open' left it uncovered for row-edit mode.
+            (markdown-table-widget--isearch-open-temporary ov t)))))))
 
 ;;; Rendering a parsed table into overlays
 
-(defun markdown-table-widget--make-row-overlay (beg eol before-str tbl)
+(defun markdown-table-widget--make-row-overlay (beg eol before-str tbl
+                                                    &optional row-idx)
   "Create a row display overlay for line [BEG, EOL] with BEFORE-STR for TBL.
-Includes the trailing newline (when present) inside the overlay and
-replaces the entire source row with a freshly allocated single-character
-`display' string (`\"\\n\"' or `\" \"'), adapting the overlay technique
-from Yibie's `org-table-widget'.  This makes every table row a single
-atomic stop for `forward-char' and `backward-char' while `before-string'
-renders pixel-aligned content."
+Optional ROW-IDX stores the 0-based row index on the overlay for O(1)
+row-index lookup.  Includes the trailing newline (when present) inside
+the overlay and replaces the entire source row with a freshly allocated
+single-character `display' string (`\"\\n\"' or `\" \"'), adapting the
+overlay technique from Yibie's `org-table-widget'.  This makes every
+table row a single atomic stop for `forward-char' and `backward-char'
+while `before-string' renders pixel-aligned content."
   (let* ((ov-end (if (and (< eol (point-max))
                           (eq (char-after eol) ?\n))
                      (1+ eol)
@@ -507,11 +647,16 @@ renders pixel-aligned content."
     (when (> (length str) 0)
       (put-text-property 0 1 'cursor t str))
     (overlay-put ov 'markdown-table-widget t)
+    (overlay-put ov 'markdown-table-widget-role 'row)
     (overlay-put ov 'markdown-table-widget-table tbl)
+    (when (integerp row-idx)
+      (overlay-put ov 'markdown-table-widget-row-index row-idx))
+    (overlay-put ov 'markdown-table-widget-orig-before str)
+    (overlay-put ov 'markdown-table-widget-orig-display disp)
     (overlay-put ov 'before-string str)
     (overlay-put ov 'display disp)
     (overlay-put ov 'evaporate t)
-    (overlay-put ov 'priority markdown-table-widget--overlay-priority)
+    (overlay-put ov 'priority markdown-table-widget-overlay-priority)
     ov))
 
 (defun markdown-table-widget--ensure-table-fontified (parsed)
@@ -590,32 +735,34 @@ in revealed state."
         (overlay-put kov 'markdown-table-widget-table tbl)
         (overlay-put kov 'keymap markdown-table-widget-map)
         (overlay-put kov 'evaporate t)
-        (overlay-put kov 'priority markdown-table-widget--overlay-priority)
+        (overlay-put kov 'priority markdown-table-widget-overlay-priority)
         ;; Header row overlay.
         (push (markdown-table-widget--make-row-overlay
                (markdown-table-widget-parsed-row-bol header)
                (markdown-table-widget-parsed-row-eol header)
                (markdown-table-widget-rendered-header-string rendered)
-               tbl)
+               tbl 0)
               row-ovs)
         ;; Delimiter / separator row overlay (1-to-1 with the source line).
         (push (markdown-table-widget--make-row-overlay
                delim-bol
                delim-eol
                (markdown-table-widget-rendered-separator-string rendered)
-               tbl)
+               tbl 1)
               row-ovs)
         ;; Data row overlays.
-        (cl-mapc
-         (lambda (prow rstr)
-           (push (markdown-table-widget--make-row-overlay
-                  (markdown-table-widget-parsed-row-bol prow)
-                  (markdown-table-widget-parsed-row-eol prow)
-                  rstr
-                  tbl)
-                 row-ovs))
-         rows
-         (markdown-table-widget-rendered-row-strings rendered))
+        (let ((row-idx 2))
+          (cl-mapc
+           (lambda (prow rstr)
+             (push (markdown-table-widget--make-row-overlay
+                    (markdown-table-widget-parsed-row-bol prow)
+                    (markdown-table-widget-parsed-row-eol prow)
+                    rstr
+                    tbl row-idx)
+                   row-ovs)
+             (setq row-idx (1+ row-idx)))
+           rows
+           (markdown-table-widget-rendered-row-strings rendered)))
         (setf (markdown-table-widget--table-keymap-ov tbl) kov
               (markdown-table-widget--table-row-ovs tbl) (nreverse row-ovs)
               (markdown-table-widget--table-sticky-header tbl)
@@ -635,22 +782,168 @@ in revealed state."
 
 ;;; Reveal & reconciliation
 
+(defun markdown-table-widget--set-active-row-markers (tbl ov)
+  "Point TBL's active-row boundary markers at row overlay OV."
+  (let* ((beg (overlay-start ov))
+         (end (overlay-end ov))
+         (has-nl (and (> end beg) (eq (char-before end) ?\n)))
+         (sm (markdown-table-widget--table-active-row-start-marker tbl))
+         (em (markdown-table-widget--table-active-row-end-marker tbl)))
+    (if (markerp sm)
+        (set-marker sm beg)
+      (setq sm (copy-marker beg nil))
+      (setf (markdown-table-widget--table-active-row-start-marker tbl) sm))
+    (set-marker-insertion-type sm nil)
+    (if (markerp em)
+        (set-marker em end)
+      (setq em (copy-marker end (not has-nl)))
+      (setf (markdown-table-widget--table-active-row-end-marker tbl) em))
+    (set-marker-insertion-type em (not has-nl))
+    (setf (markdown-table-widget--table-active-row-has-nl-p tbl) has-nl)))
+
+(defun markdown-table-widget--active-row-bounds (tbl)
+  "Return (START . END) of TBL's active row span, or nil if invalid."
+  (let ((sm (markdown-table-widget--table-active-row-start-marker tbl))
+        (em (markdown-table-widget--table-active-row-end-marker tbl)))
+    (when (and (markerp sm) (marker-buffer sm)
+               (markerp em) (marker-buffer em))
+      (let ((sp (marker-position sm))
+            (ep (marker-position em)))
+        (when (and sp ep (<= sp ep))
+          (cons sp ep))))))
+
+(defun markdown-table-widget--finish-other-editing-table (target-tbl)
+  "Reconcile or exit any open revealed/row-edit table other than TARGET-TBL.
+Return non-nil if a reconciliation ran (in which case an adjacent
+TARGET-TBL may have been recreated)."
+  (let ((reconciled nil))
+    (when (and markdown-table-widget--revealed-table
+               (not (eq markdown-table-widget--revealed-table target-tbl)))
+      (let* ((other markdown-table-widget--revealed-table)
+             (b (markdown-table-widget--table-bounds other)))
+        (setq markdown-table-widget--revealed-table nil)
+        (if b
+            (markdown-table-widget--reconcile-region (car b) (cdr b) nil)
+          (markdown-table-widget--render-buffer nil))
+        (setq reconciled t)))
+    (when (and markdown-table-widget--row-edit-table
+               (not (eq markdown-table-widget--row-edit-table target-tbl)))
+      (let ((other markdown-table-widget--row-edit-table))
+        (if (markdown-table-widget--table-active-row-dirty-p other)
+            (let ((b (markdown-table-widget--table-bounds other)))
+              (markdown-table-widget--clear-row-edit-state other)
+              (if b
+                  (markdown-table-widget--reconcile-region (car b) (cdr b) nil)
+                (markdown-table-widget--render-buffer nil))
+              (setq reconciled t))
+          (markdown-table-widget--exit-row-edit other t))))
+    reconciled))
+
+(defun markdown-table-widget--enter-row-edit (tbl pos &optional snap-point no-sticky)
+  "Enter row-level edit mode on TBL uncovering the row covering POS.
+When SNAP-POINT is non-nil and point sits at end-of-line, place point at
+the row's start.  When NO-STICKY is non-nil, skip refreshing the sticky
+header (caller will update it)."
+  (when (markdown-table-widget--finish-other-editing-table tbl)
+    (setq tbl (markdown-table-widget--table-at-pos pos)))
+  (when-let* ((ov (and tbl (markdown-table-widget--row-overlay-only-at tbl pos))))
+    (markdown-table-widget--set-table-keymap-enabled tbl nil)
+    (markdown-table-widget--uncover-row-overlay ov)
+    (markdown-table-widget--set-active-row-markers tbl ov)
+    (setf (markdown-table-widget--table-row-edit-p tbl) t
+          (markdown-table-widget--table-active-row-ov tbl) ov
+          (markdown-table-widget--table-active-row-dirty-p tbl) nil)
+    (setq markdown-table-widget--row-edit-table tbl)
+    (when (and snap-point (eolp))
+      (goto-char (line-beginning-position)))
+    (unless no-sticky
+      (markdown-table-widget--update-sticky-header))
+    t))
+
+(defun markdown-table-widget--switch-active-row (tbl pos)
+  "Switch TBL's uncovered active row to the row at POS in O(1) time."
+  (when-let* ((new-ov (markdown-table-widget--row-overlay-only-at tbl pos)))
+    (let ((old-ov (markdown-table-widget--table-active-row-ov tbl)))
+      (unless (eq old-ov new-ov)
+        (when old-ov
+          (markdown-table-widget--cover-row-overlay old-ov))
+        (markdown-table-widget--uncover-row-overlay new-ov)
+        (markdown-table-widget--set-active-row-markers tbl new-ov)
+        (setf (markdown-table-widget--table-active-row-ov tbl) new-ov)))
+    t))
+
+(defun markdown-table-widget--exit-row-edit (tbl &optional no-sticky)
+  "Exit row-level edit mode on unmodified TBL in O(1) time.
+When NO-STICKY is non-nil, skip refreshing the sticky header."
+  (when-let* ((old-ov (markdown-table-widget--table-active-row-ov tbl)))
+    (markdown-table-widget--cover-row-overlay old-ov))
+  (markdown-table-widget--set-table-keymap-enabled tbl t)
+  (markdown-table-widget--clear-row-edit-state tbl)
+  (unless no-sticky
+    (markdown-table-widget--update-sticky-header)))
+
 (defun markdown-table-widget--reveal-table (tbl &optional snap-point)
   "Reveal the raw Markdown source for managed table TBL.
 When SNAP-POINT is non-nil and point sits at a row's end (for example
 after invisibility adjustment), place point cleanly at that row's start."
-  (markdown-table-widget--delete-table-overlays tbl)
-  (setf (markdown-table-widget--table-revealed-p tbl) t)
-  (setq markdown-table-widget--revealed-table tbl)
-  (when (and snap-point (eolp))
-    (goto-char (line-beginning-position)))
-  (markdown-table-widget--update-sticky-header))
+  (let ((tb (markdown-table-widget--table-bounds tbl)))
+    (when (markdown-table-widget--finish-other-editing-table tbl)
+      (setq tbl (or (and tb (markdown-table-widget--table-at-pos (car tb)))
+                    (markdown-table-widget--table-at-pos (point))))))
+  (when tbl
+    (when (eq markdown-table-widget--row-edit-table tbl)
+      (markdown-table-widget--clear-row-edit-state tbl))
+    (markdown-table-widget--delete-table-overlays tbl)
+    (setf (markdown-table-widget--table-revealed-p tbl) t)
+    (setq markdown-table-widget--revealed-table tbl)
+    (when (and snap-point (eolp))
+      (goto-char (line-beginning-position)))
+    (markdown-table-widget--update-sticky-header)))
 
 (defun markdown-table-widget--line-blank-p (bol eol)
   "Return non-nil if [BOL, EOL) contains only horizontal whitespace."
   (save-excursion
     (goto-char bol)
     (= (skip-chars-forward " \t\r" eol) (- eol bol))))
+
+(defun markdown-table-widget--point-still-in-active-row-p (tbl pos)
+  "Return non-nil if POS is still inside TBL's intact active row span."
+  (when-let* ((rb (markdown-table-widget--active-row-bounds tbl))
+              (tb (markdown-table-widget--table-bounds tbl)))
+    (let* ((rs (car rb))
+           (re (cdr rb))
+           (has-nl (markdown-table-widget--table-active-row-has-nl-p tbl))
+           (ts (car tb))
+           (te (cdr tb)))
+      ;; Structural integrity check: if edits merged the active row with
+      ;; an adjacent covered row or deleted its trailing newline, force
+      ;; immediate reconciliation.
+      (when (and (or (= rs (point-min))
+                     (eq (char-before rs) ?\n))
+                 (if has-nl
+                     (and (< rs re)
+                          (eq (char-before re) ?\n))
+                   t))
+        ;; Half-open [rs, re) when newline-terminated; closed [rs, re] at EOF.
+        (when (and (<= rs pos)
+                   (if has-nl (< pos re) (<= pos re)))
+          ;; Exit cleanly at table bottom after a blank separating line
+          ;; (e.g., user pressed RET twice to start a new paragraph).
+          (save-excursion
+            (goto-char pos)
+            (let* ((bol (line-beginning-position))
+                   (eol (line-end-position))
+                   (at-bottom (>= eol te))
+                   (prev-blank
+                    (and (> bol ts)
+                         (save-excursion
+                           (goto-char bol)
+                           (and (zerop (forward-line -1))
+                                (>= (line-beginning-position) ts)
+                                (markdown-table-widget--line-blank-p
+                                 (line-beginning-position)
+                                 (line-end-position)))))))
+              (not (and at-bottom prev-blank)))))))))
 
 (defun markdown-table-widget--point-still-in-revealed-p (tbl pos)
   "Return non-nil if POS is still inside or extending revealed table TBL.
@@ -689,12 +982,32 @@ the bottom of the table."
              (cur-blank (> bol s))
              (t t))))))))
 
+(defun markdown-table-widget--extend-row-edit-to-line (tbl last-row-pos pos)
+  "Enter row-edit on TBL's last row at LAST-ROW-POS and extend through POS.
+Used across relayout/reconcile when point sits on a newly opened blank
+row immediately following TBL's last parsed line."
+  (when (markdown-table-widget--enter-row-edit tbl last-row-pos nil t)
+    (let* ((new-eol (save-excursion
+                      (goto-char pos)
+                      (line-end-position)))
+           (has-nl (and (< new-eol (point-max))
+                        (eq (char-after new-eol) ?\n)))
+           (new-re (if has-nl (1+ new-eol) new-eol))
+           (em (markdown-table-widget--table-active-row-end-marker tbl)))
+      (set-marker (markdown-table-widget--table-end-marker tbl) new-eol)
+      (when (markerp em)
+        (set-marker em new-re)
+        (set-marker-insertion-type em (not has-nl)))
+      (setf (markdown-table-widget--table-active-row-has-nl-p tbl) has-nl
+            (markdown-table-widget--table-active-row-dirty-p tbl) t))
+    t))
+
 (defun markdown-table-widget--reconcile-region (beg end
                                                 &optional keep-revealed-at-point
                                                 reveal-edited-at-point)
   "Re-parse and re-render all tables overlapping [BEG, END).
-When KEEP-REVEALED-AT-POINT is non-nil, preserve revealed state for any
-table containing point that was already revealed (or when
+When KEEP-REVEALED-AT-POINT is non-nil, preserve revealed or row-edit
+state for any table containing point that was already open (or when
 `markdown-table-widget-reveal-on-point' is enabled).
 When REVEAL-EDITED-AT-POINT is non-nil and the dirty range [BEG, END]
 contains point, leave a table containing point (or whose newly opened
@@ -707,6 +1020,7 @@ leaves it so typing a brand-new table does not collapse under point."
              (pmax (point-max))
              (win (markdown-table-widget--target-window))
              (pt (point))
+             (rop-mode (markdown-table-widget--reveal-on-point-mode))
              (prev-rev markdown-table-widget--revealed-table)
              (prev-rev-bounds (and prev-rev
                                    (markdown-table-widget--table-bounds prev-rev)))
@@ -714,6 +1028,20 @@ leaves it so typing a brand-new table does not collapse under point."
                                 prev-rev-bounds
                                 (<= (car prev-rev-bounds) pt)
                                 (<= pt (cdr prev-rev-bounds))))
+             (prev-row-edit markdown-table-widget--row-edit-table)
+             (prev-row-bounds (and prev-row-edit
+                                   (markdown-table-widget--table-bounds prev-row-edit)))
+             (preserve-row-edit (and keep-revealed-at-point
+                                     prev-row-bounds
+                                     (<= (car prev-row-bounds) pt)
+                                     (<= pt (cdr prev-row-bounds))))
+             (prev-sup markdown-table-widget--suppressed-table)
+             (prev-sup-bounds (and prev-sup
+                                   (markdown-table-widget--table-bounds prev-sup)))
+             (preserve-suppressed (and keep-revealed-at-point
+                                       prev-sup-bounds
+                                       (<= (car prev-sup-bounds) pt)
+                                       (<= pt (cdr prev-sup-bounds))))
              (dirty-has-point (and reveal-edited-at-point
                                    (<= beg pt) (<= pt end)))
              (exp-beg (save-excursion
@@ -774,28 +1102,53 @@ leaves it so typing a brand-new table does not collapse under point."
                                markdown-table-widget--tables)))
                 (unless overlaps-kept
                   (let* ((pt-in-table (and (<= ps pt) (<= pt pe)))
-                         (table-touched-or-new
-                          (and dirty-has-point
-                               (or (not (member (cons ps pe) prev-rendered-bounds))
-                                   (and (<= beg pe) (>= end ps)))))
-                         (pt-on-next-new-row
-                          (and table-touched-or-new
-                               (< pe pmax)
+                         (suppressed-here (and preserve-suppressed pt-in-table))
+                         (pt-immediately-below
+                          (and (< pe pmax)
                                (eq (char-after pe) ?\n)
                                (> pt pe)
                                (save-excursion
                                  (goto-char pt)
                                  (= (line-beginning-position) (1+ pe)))))
-                         (reveal-now
+                         (pt-on-preserved-row-new-line
+                          (and preserve-row-edit
+                               pt-immediately-below
+                               (<= (car prev-row-bounds) ps)
+                               (<= pe (cdr prev-row-bounds))))
+                         (pt-on-preserved-rev-new-line
+                          (and preserve-rev
+                               pt-immediately-below
+                               (<= (car prev-rev-bounds) ps)
+                               (<= pe (cdr prev-rev-bounds))))
+                         (table-touched-or-new
+                          (and dirty-has-point
+                               (or (not (member (cons ps pe) prev-rendered-bounds))
+                                   (and (<= beg pe) (>= end ps)))))
+                         (pt-on-next-new-row
+                          (and (not pt-on-preserved-row-new-line)
+                               (or pt-on-preserved-rev-new-line
+                                   (and table-touched-or-new
+                                        pt-immediately-below))))
+                         (reveal-full-now
                           (or (and keep-revealed-at-point
                                    pt-in-table
-                                   (or markdown-table-widget-reveal-on-point
-                                       preserve-rev
-                                       dirty-has-point))
+                                   (not suppressed-here)
+                                   (or preserve-rev
+                                       (and (not preserve-row-edit)
+                                            (or (eq rop-mode 'table)
+                                                dirty-has-point))))
                               pt-on-next-new-row))
+                         (reveal-row-now
+                          (and (not reveal-full-now)
+                               (not suppressed-here)
+                               keep-revealed-at-point
+                               (or (and pt-in-table
+                                        (or preserve-row-edit
+                                            (eq rop-mode 'row)))
+                                   pt-on-preserved-row-new-line)))
                          (tbl (markdown-table-widget--create-table-record
-                               parsed win reveal-now)))
-                    (when (and reveal-now pt-on-next-new-row)
+                               parsed win reveal-full-now)))
+                    (when (and reveal-full-now pt-on-next-new-row)
                       (let ((new-end
                              (save-excursion
                                (goto-char pt)
@@ -806,8 +1159,29 @@ leaves it so typing a brand-new table does not collapse under point."
                         (set-marker (markdown-table-widget--table-end-marker tbl)
                                     new-end)))
                     (push tbl markdown-table-widget--tables)
-                    (when reveal-now
-                      (setq markdown-table-widget--revealed-table tbl))))))))
+                    (cond
+                     (suppressed-here
+                      (setq markdown-table-widget--suppressed-table tbl))
+                     (reveal-full-now
+                      (setq markdown-table-widget--revealed-table tbl))
+                     (pt-on-preserved-row-new-line
+                      (markdown-table-widget--extend-row-edit-to-line tbl pe pt))
+                     (reveal-row-now
+                      (markdown-table-widget--enter-row-edit tbl pt nil t)))))))))
+        ;; If pending `after-change' edits lie completely inside the region we
+        ;; just reconciled, discard them and cancel the idle timer so a stale
+        ;; flush cannot fire later mid-edit.
+        (when markdown-table-widget--dirty-region
+          (let* ((bm (car markdown-table-widget--dirty-region))
+                 (em (cdr markdown-table-widget--dirty-region))
+                 (dbeg (and (markerp bm) (marker-buffer bm) (marker-position bm)))
+                 (dend (and (markerp em) (marker-buffer em) (marker-position em))))
+            (when (or (null dbeg) (null dend)
+                      (and (>= dbeg exp-beg) (<= dend exp-end)))
+              (markdown-table-widget--clear-dirty-region)
+              (when (timerp markdown-table-widget--change-timer)
+                (cancel-timer markdown-table-widget--change-timer)
+                (setq markdown-table-widget--change-timer nil)))))
         (markdown-table-widget--sort-tables)
         (markdown-table-widget--update-sticky-header)))))
 
@@ -815,17 +1189,34 @@ leaves it so typing a brand-new table does not collapse under point."
                                                        preserve-revealed)
   "Clear and render all Markdown tables in the current buffer.
 When KEEP-REVEALED-AT-POINT is non-nil and auto-reveal on point is
-enabled, leave the table containing point revealed.  When
-PRESERVE-REVEALED is non-nil, also preserve any currently revealed table
-containing point even when `markdown-table-widget-reveal-on-point' is nil."
+enabled, leave the table (or active row) containing point revealed.
+When PRESERVE-REVEALED is non-nil, also preserve any currently revealed
+or row-edited table containing point even when
+`markdown-table-widget-reveal-on-point' is nil."
   (let* ((pt (point))
+         (pmax (point-max))
+         (rop-mode (markdown-table-widget--reveal-on-point-mode))
          (prev-rev-bounds (and preserve-revealed
                                markdown-table-widget--revealed-table
                                (markdown-table-widget--table-bounds
                                 markdown-table-widget--revealed-table)))
-         (keep-explicit (and prev-rev-bounds
-                             (<= (car prev-rev-bounds) pt)
-                             (<= pt (cdr prev-rev-bounds)))))
+         (keep-explicit-full (and prev-rev-bounds
+                                  (<= (car prev-rev-bounds) pt)
+                                  (<= pt (cdr prev-rev-bounds))))
+         (prev-row-bounds (and preserve-revealed
+                               markdown-table-widget--row-edit-table
+                               (markdown-table-widget--table-bounds
+                                markdown-table-widget--row-edit-table)))
+         (keep-explicit-row (and prev-row-bounds
+                                 (<= (car prev-row-bounds) pt)
+                                 (<= pt (cdr prev-row-bounds))))
+         (prev-sup-bounds (and preserve-revealed
+                               markdown-table-widget--suppressed-table
+                               (markdown-table-widget--table-bounds
+                                markdown-table-widget--suppressed-table)))
+         (keep-suppressed (and prev-sup-bounds
+                               (<= (car prev-sup-bounds) pt)
+                               (<= pt (cdr prev-sup-bounds)))))
     (markdown-table-widget--clear-all-tables)
     (setq markdown-table-widget--last-display-state
           (markdown-table-widget--display-state-key))
@@ -841,17 +1232,62 @@ containing point even when `markdown-table-widget-reveal-on-point' is nil."
             (dolist (parsed parsed-tables)
               (let* ((ps (markdown-table-widget-parsed-table-start parsed))
                      (pe (markdown-table-widget-parsed-table-end parsed))
-                     (reveal-now
-                      (or (and keep-revealed-at-point
-                               markdown-table-widget-reveal-on-point
-                               (<= ps pt) (<= pt pe))
-                          (and keep-explicit
-                               (<= ps pt) (<= pt pe))))
+                     (pt-in (and (<= ps pt) (<= pt pe)))
+                     (suppressed-here (and keep-suppressed pt-in))
+                     (pt-immediately-below
+                      (and (< pe pmax)
+                           (eq (char-after pe) ?\n)
+                           (> pt pe)
+                           (save-excursion
+                             (goto-char pt)
+                             (= (line-beginning-position) (1+ pe)))))
+                     (pt-on-preserved-full-new-line
+                      (and keep-explicit-full
+                           pt-immediately-below
+                           (<= (car prev-rev-bounds) ps)
+                           (<= pe (cdr prev-rev-bounds))))
+                     (pt-on-preserved-row-new-line
+                      (and keep-explicit-row
+                           pt-immediately-below
+                           (<= (car prev-row-bounds) ps)
+                           (<= pe (cdr prev-row-bounds))))
+                     (reveal-full-now
+                      (or pt-on-preserved-full-new-line
+                          (and pt-in (not suppressed-here)
+                               (or keep-explicit-full
+                                   (and keep-revealed-at-point
+                                        (eq rop-mode 'table)
+                                        (not keep-explicit-row))))))
+                     (reveal-row-now
+                      (and (not reveal-full-now)
+                           (not suppressed-here)
+                           (or pt-on-preserved-row-new-line
+                               (and pt-in
+                                    (or keep-explicit-row
+                                        (and keep-revealed-at-point
+                                             (eq rop-mode 'row)))))))
                      (tbl (markdown-table-widget--create-table-record
-                           parsed win reveal-now)))
+                           parsed win reveal-full-now)))
+                (when pt-on-preserved-full-new-line
+                  (let ((new-end
+                         (save-excursion
+                           (goto-char pt)
+                           (let ((eol (line-end-position)))
+                             (if (markdown-table-widget--line-blank-p pt eol)
+                                 eol
+                               pt)))))
+                    (set-marker (markdown-table-widget--table-end-marker tbl)
+                                new-end)))
                 (push tbl markdown-table-widget--tables)
-                (when reveal-now
-                  (setq markdown-table-widget--revealed-table tbl)))))
+                (cond
+                 (suppressed-here
+                  (setq markdown-table-widget--suppressed-table tbl))
+                 (reveal-full-now
+                  (setq markdown-table-widget--revealed-table tbl))
+                 (pt-on-preserved-row-new-line
+                  (markdown-table-widget--extend-row-edit-to-line tbl pe pt))
+                 (reveal-row-now
+                  (markdown-table-widget--enter-row-edit tbl pt nil t))))))
           (markdown-table-widget--sort-tables)))))
   (markdown-table-widget--update-sticky-header))
 
@@ -889,9 +1325,12 @@ Optional WIN-START overrides `(window-start window)' (used from
                                          (marker-buffer lmark)
                                          (marker-position lmark))))
                 ;; Header scrolled off above `wstart', and at least the final
-                ;; data row's overlay (`last-bol') is still at/below `wstart'.
+                ;; data row's overlay (`last-bol')—or newly appended rows in
+                ;; row-edit mode—is still visible at/below `wstart'.
                 (and (< (car b) wstart)
-                     (<= wstart last-bol)))))
+                     (or (<= wstart last-bol)
+                         (and (markdown-table-widget--table-row-edit-p tbl)
+                              (< wstart (cdr b))))))))
        markdown-table-widget--tables))))
 
 (defun markdown-table-widget--eval-header-line ()
@@ -970,28 +1409,33 @@ Optional WIN-START supplies the new start position for WINDOW."
   "Return (INDEX . OVERLAY) for the rendered row of TBL containing POS, or nil.
 Row overlays are adjacent half-open ranges `[bol, next-bol)', with a
 special boundary match at `point-max' for EOF tables lacking a trailing
-newline."
-  (let ((ovs (markdown-table-widget--table-row-ovs tbl))
-        (idx 0)
-        (found nil))
-    (while (and ovs (not found))
-      (let ((ov (car ovs)))
-        (when (and (overlay-buffer ov)
-                   (<= (overlay-start ov) pos)
-                   (< pos (overlay-end ov)))
-          (setq found (cons idx ov))))
-      (setq ovs (cdr ovs)
-            idx (1+ idx)))
-    (or found
-        (when (and (> pos (point-min))
-                   (= pos (point-max))
-                   (not (eq (char-before pos) ?\n)))
-          (let* ((all (markdown-table-widget--table-row-ovs tbl))
-                 (last-idx (1- (length all)))
-                 (last-ov (and (>= last-idx 0) (nth last-idx all))))
-            (when (and last-ov (overlay-buffer last-ov)
-                       (= (overlay-end last-ov) pos))
-              (cons last-idx last-ov)))))))
+newline.  Uses O(1) overlay property lookup when available."
+  (or
+   (when-let* ((ov (markdown-table-widget--row-overlay-only-at tbl pos))
+               (idx (overlay-get ov 'markdown-table-widget-row-index)))
+     (when (integerp idx)
+       (cons idx ov)))
+   (let ((ovs (markdown-table-widget--table-row-ovs tbl))
+         (idx 0)
+         (found nil))
+     (while (and ovs (not found))
+       (let ((ov (car ovs)))
+         (when (and (overlay-buffer ov)
+                    (<= (overlay-start ov) pos)
+                    (< pos (overlay-end ov)))
+           (setq found (cons idx ov))))
+       (setq ovs (cdr ovs)
+             idx (1+ idx)))
+     (or found
+         (when (and (> pos (point-min))
+                    (= pos (point-max))
+                    (not (eq (char-before pos) ?\n)))
+           (let* ((all (markdown-table-widget--table-row-ovs tbl))
+                  (last-idx (1- (length all)))
+                  (last-ov (and (>= last-idx 0) (nth last-idx all))))
+             (when (and last-ov (overlay-buffer last-ov)
+                        (= (overlay-end last-ov) pos))
+               (cons last-idx last-ov))))))))
 
 (defun markdown-table-widget--step-rows (tbl row-idx delta &optional noerror)
   "Move DELTA rows from ROW-IDX inside rendered table TBL.
@@ -1032,7 +1476,7 @@ buffer boundaries."
                      (above-tbl (markdown-table-widget--table-at-pos above-eol))
                      (above-hit (and above-tbl
                                      (not (eq above-tbl tbl))
-                                     (not (markdown-table-widget--table-revealed-p above-tbl))
+                                     (not (markdown-table-widget--table-editing-p above-tbl))
                                      (markdown-table-widget--row-overlay-at
                                       above-tbl above-eol))))
                 (if above-hit
@@ -1063,7 +1507,7 @@ buffer boundaries."
                        (below-tbl (markdown-table-widget--table-at-pos after-pos))
                        (below-hit (and below-tbl
                                        (not (eq below-tbl tbl))
-                                       (not (markdown-table-widget--table-revealed-p below-tbl))
+                                       (not (markdown-table-widget--table-editing-p below-tbl))
                                        (markdown-table-widget--row-overlay-at
                                         below-tbl after-pos))))
                   (if below-hit
@@ -1085,54 +1529,74 @@ buffer boundaries."
   (when markdown-table-widget-mode
     (setq markdown-table-widget--pre-point (point))))
 
-(defun markdown-table-widget--adjust-point-after-motion ()
-  "Keep cursor on the left edge and 1-to-1 across rows after vertical motion.
-Handles entering a table from outside via `next-line'/`previous-line'
-\(including preventing `display' newlines from skipping the header row)
-as well as non-remapped vertical motions (such as Evil `j'/`k')."
+(defun markdown-table-widget--adjust-motion-across-covered-rows ()
+  "Keep vertical motion 1-to-1 across covered rows before reveal transitions.
+Handles non-remapped vertical motions starting on a covered row (such as
+Evil `j'/`k') and prevents `vertical-motion' from skipping a multi-line
+covered row when moving down from an uncovered line (either outside a
+table or from an uncovered row in row-edit mode)."
   (let* ((cmd this-command)
          (down-p (memq cmd markdown-table-widget--down-motion-commands))
          (up-p (memq cmd markdown-table-widget--up-motion-commands))
          (pre markdown-table-widget--pre-point))
-    (when (and (or down-p up-p) (integerp pre))
+    (when (and (or down-p up-p)
+               (integerp pre)
+               (<= (point-min) pre)
+               (<= pre (point-max)))
       (let* ((pt (point))
              (pre-tbl (markdown-table-widget--table-at-pos pre))
-             (pre-hit (and pre-tbl
-                           (not (markdown-table-widget--table-revealed-p pre-tbl))
-                           (markdown-table-widget--row-overlay-at pre-tbl pre))))
+             (pre-ov (and pre-tbl
+                          (not (markdown-table-widget--table-revealed-p pre-tbl))
+                          (markdown-table-widget--row-overlay-only-at pre-tbl pre)))
+             (pre-hit (when (markdown-table-widget--row-overlay-covered-p pre-ov)
+                        (or (when-let* ((idx (overlay-get
+                                              pre-ov
+                                              'markdown-table-widget-row-index)))
+                              (when (integerp idx)
+                                (cons idx pre-ov)))
+                            (markdown-table-widget--row-overlay-at pre-tbl pre)))))
         (cond
-         ;; Non-remapped vertical motion starting on a rendered table row
+         ;; Non-remapped vertical motion starting on a covered table row
          ;; (e.g. Evil `j'/`k' or `C-p' from EOF without trailing newline):
          ;; step cleanly 1 row in the requested direction.
          (pre-hit
           (let ((step (if down-p 1 -1)))
             (markdown-table-widget--step-rows pre-tbl (car pre-hit) step t)))
-         ;; Entering a rendered table from the line immediately above it via
-         ;; `next-line': `vertical-motion' across multi-line `display' rows can
-         ;; jump past the header row; land cleanly on row 0 (header).
+         ;; Moving down one line from an uncovered line (outside a table or
+         ;; an uncovered row in row-edit mode): `vertical-motion' across a
+         ;; multi-line `before-string' + `display' row can jump past that row;
+         ;; land cleanly on its start.
          ((and down-p
                (null last-prefix-arg)
                (let ((next-bol (save-excursion
                                  (goto-char pre)
                                  (when (zerop (forward-line 1))
                                    (point)))))
-                 (when (and next-bol (< next-bol pt))
+                 (when (and next-bol (> pt next-bol))
                    (let* ((tbl (markdown-table-widget--table-at-pos next-bol))
-                          (hit (and tbl
-                                    (not (markdown-table-widget--table-revealed-p tbl))
-                                    (markdown-table-widget--row-overlay-at
-                                     tbl next-bol))))
-                     (when (and hit (= (car hit) 0))
-                       (goto-char (overlay-start (cdr hit)))
-                       t))))))
-         ;; Landed inside a rendered row overlay from outside: snap to left edge.
-         (t
-          (let* ((tbl (markdown-table-widget--table-at-pos pt))
-                 (hit (and tbl
-                           (not (markdown-table-widget--table-revealed-p tbl))
-                           (markdown-table-widget--row-overlay-at tbl pt))))
-            (when (and hit (/= pt (overlay-start (cdr hit))))
-              (goto-char (overlay-start (cdr hit)))))))))))
+                          (ov (and tbl
+                                   (not (markdown-table-widget--table-revealed-p tbl))
+                                   (markdown-table-widget--row-overlay-only-at
+                                    tbl next-bol))))
+                     (when (and (markdown-table-widget--row-overlay-covered-p ov)
+                                (>= pt (overlay-end ov)))
+                       (goto-char (overlay-start ov))
+                       t)))))))))))
+
+(defun markdown-table-widget--snap-point-to-covered-row ()
+  "Pin cursor to the left edge if vertical motion landed inside a covered row."
+  (let ((cmd this-command))
+    (when (and (integerp markdown-table-widget--pre-point)
+               (or (memq cmd markdown-table-widget--down-motion-commands)
+                   (memq cmd markdown-table-widget--up-motion-commands)))
+      (let* ((pt (point))
+             (tbl (markdown-table-widget--table-at-pos pt))
+             (ov (and tbl
+                      (not (markdown-table-widget--table-revealed-p tbl))
+                      (markdown-table-widget--row-overlay-only-at tbl pt))))
+        (when (and (markdown-table-widget--row-overlay-covered-p ov)
+                   (/= pt (overlay-start ov)))
+          (goto-char (overlay-start ov)))))))
 
 (defun markdown-table-widget--post-command ()
   "Handle point movement into/out of tables, display changes, and re-rendering."
@@ -1146,14 +1610,18 @@ as well as non-remapped vertical motions (such as Evil `j'/`k')."
           (when (markdown-table-widget--should-render-p)
             (markdown-table-widget--render-buffer t t))))
       (unless (bound-and-true-p isearch-mode)
-        (let ((pt (point)))
-          ;; 1. Clear manual-toggle suppression once point leaves that table.
+        ;; 1. Keep vertical motion 1-to-1 across covered rows before reveal
+        ;;    transitions so multi-line overlays never skip a row.
+        (markdown-table-widget--adjust-motion-across-covered-rows)
+        (let ((pt (point))
+              (rop-mode (markdown-table-widget--reveal-on-point-mode)))
+          ;; 2. Clear manual-toggle suppression once point leaves that table.
           (when markdown-table-widget--suppressed-table
             (let ((b (markdown-table-widget--table-bounds
                       markdown-table-widget--suppressed-table)))
               (unless (and b (<= (car b) pt) (<= pt (cdr b)))
                 (setq markdown-table-widget--suppressed-table nil))))
-          ;; 2. Check if point left the currently revealed table.
+          ;; 3a. Check if point left the currently full-revealed table.
           (when-let* ((rev markdown-table-widget--revealed-table))
             (unless (markdown-table-widget--point-still-in-revealed-p rev pt)
               (let ((b (markdown-table-widget--table-bounds rev)))
@@ -1161,16 +1629,47 @@ as well as non-remapped vertical motions (such as Evil `j'/`k')."
                 (if b
                     (markdown-table-widget--reconcile-region (car b) (cdr b) nil)
                   (markdown-table-widget--render-buffer nil)))))
-          ;; 3. If `reveal-on-point' is active, reveal any rendered table entered.
-          (when (and markdown-table-widget-reveal-on-point
-                     (null markdown-table-widget--revealed-table))
+          ;; 3b. Handle active row-edit table transitions.
+          (when-let* ((rtbl markdown-table-widget--row-edit-table))
+            (unless (markdown-table-widget--point-still-in-active-row-p rtbl pt)
+              (let ((dirty (markdown-table-widget--table-active-row-dirty-p rtbl))
+                    (b (markdown-table-widget--table-bounds rtbl)))
+                (cond
+                 ;; Active row was modified or its row boundary broke:
+                 ;; re-parse/re-layout once, then re-open row if still inside.
+                 (dirty
+                  (let ((in-old-span (and b (<= (car b) pt) (<= pt (cdr b)))))
+                    (markdown-table-widget--clear-row-edit-state rtbl)
+                    (if b
+                        (markdown-table-widget--reconcile-region (car b) (cdr b) nil)
+                      (markdown-table-widget--render-buffer nil))
+                    (when in-old-span
+                      (when-let* ((new-tbl (markdown-table-widget--table-at-pos pt)))
+                        (unless (markdown-table-widget--table-editing-p new-tbl)
+                          (markdown-table-widget--enter-row-edit
+                           new-tbl pt nil t))))))
+                 ;; Unmodified row, point moved to another row in the same table:
+                 ;; O(1) overlay swap without re-parsing or re-laying out.
+                 ((and b (<= (car b) pt) (<= pt (cdr b))
+                       (markdown-table-widget--row-overlay-only-at rtbl pt))
+                  (markdown-table-widget--switch-active-row rtbl pt))
+                 ;; Unmodified row, point moved outside the table:
+                 ;; O(1) restore cached overlay and widget keymap.
+                 (t
+                  (markdown-table-widget--exit-row-edit rtbl t))))))
+          ;; 4. If `reveal-on-point' is active, reveal any rendered table entered.
+          (when (and rop-mode
+                     (null markdown-table-widget--revealed-table)
+                     (null markdown-table-widget--row-edit-table))
             (when-let* ((tbl (markdown-table-widget--table-at-pos pt)))
-              (unless (or (markdown-table-widget--table-revealed-p tbl)
+              (unless (or (markdown-table-widget--table-editing-p tbl)
                           (eq tbl markdown-table-widget--suppressed-table))
-                (markdown-table-widget--reveal-table tbl nil))))
-          ;; 4. Keep cursor on the left edge and unstuck across rendered rows.
-          (markdown-table-widget--adjust-point-after-motion)))
-      ;; 5. Refresh sticky header in case scrolling occurred during the command.
+                (if (eq rop-mode 'row)
+                    (markdown-table-widget--enter-row-edit tbl pt nil t)
+                  (markdown-table-widget--reveal-table tbl nil)))))
+          ;; 5. Pin cursor to left edge if motion landed inside a covered row.
+          (markdown-table-widget--snap-point-to-covered-row)))
+      ;; 6. Refresh sticky header in case scrolling or reveal changed state.
       (when markdown-table-widget-sticky-header
         (markdown-table-widget--update-sticky-header (selected-window))))))
 
@@ -1193,14 +1692,27 @@ as well as non-remapped vertical motions (such as Evil `j'/`k')."
   "Record edits in [BEG, END) for deferred reconciliation."
   (when (and markdown-table-widget-mode
              (not markdown-table-widget--inhibit-change))
-    ;; Ignore edits occurring inside the currently revealed table; it will
-    ;; be re-parsed and re-rendered when point exits.
+    ;; Ignore edits occurring inside the currently revealed table or the
+    ;; active row of a row-edited table; they reconcile when point leaves.
     (let* ((rev markdown-table-widget--revealed-table)
            (rev-bounds (and rev (markdown-table-widget--table-bounds rev)))
            (inside-revealed (and rev-bounds
                                  (>= beg (car rev-bounds))
-                                 (<= end (cdr rev-bounds)))))
-      (unless inside-revealed
+                                 (<= end (cdr rev-bounds))))
+           (rtbl markdown-table-widget--row-edit-table)
+           (row-bounds (and rtbl (markdown-table-widget--active-row-bounds rtbl)))
+           (inside-active-row (and row-bounds
+                                   (>= beg (car row-bounds))
+                                   (<= end (cdr row-bounds)))))
+      (when inside-active-row
+        (setf (markdown-table-widget--table-active-row-dirty-p rtbl) t))
+      (unless (or inside-revealed inside-active-row)
+        ;; If an edit outside the active row still touched the row-edit table
+        ;; (e.g. `transpose-lines' or a programmatic edit on a covered row),
+        ;; flag the table dirty so row switches will not reuse stale overlays.
+        (when-let* ((tb (and rtbl (markdown-table-widget--table-bounds rtbl))))
+          (when (and (<= beg (cdr tb)) (>= end (car tb)))
+            (setf (markdown-table-widget--table-active-row-dirty-p rtbl) t)))
         (if (and markdown-table-widget--dirty-region
                  (markerp (car markdown-table-widget--dirty-region))
                  (marker-buffer (car markdown-table-widget--dirty-region))
@@ -1301,7 +1813,7 @@ When FORCE is non-nil, invalidate the cached layout key first."
   (let* ((n (or arg 1))
          (tbl (markdown-table-widget--table-at-pos (point)))
          (hit (and tbl
-                   (not (markdown-table-widget--table-revealed-p tbl))
+                   (not (markdown-table-widget--table-editing-p tbl))
                    (markdown-table-widget--row-overlay-at tbl (point)))))
     (if hit
         (markdown-table-widget--step-rows tbl (car hit) n)
@@ -1313,25 +1825,66 @@ When FORCE is non-nil, invalidate the cached layout key first."
   (let* ((n (or arg 1))
          (tbl (markdown-table-widget--table-at-pos (point)))
          (hit (and tbl
-                   (not (markdown-table-widget--table-revealed-p tbl))
+                   (not (markdown-table-widget--table-editing-p tbl))
                    (markdown-table-widget--row-overlay-at tbl (point)))))
     (if hit
         (markdown-table-widget--step-rows tbl (car hit) (- n))
       (line-move (- n)))))
 
 ;;;###autoload
-(defun markdown-table-widget-edit ()
+(defun markdown-table-widget-edit (&optional arg)
   "Reveal the raw Markdown source of the table widget at point for editing.
-Moving point outside the table automatically re-renders the widget."
-  (interactive)
+By default, follow `markdown-table-widget-edit-scope':
+- When `table', reveal the entire table (`org-table-widget' style);
+  with prefix argument ARG (`C-u e'), enter row-level edit mode instead.
+- When `row', enter row-level edit mode (only the row under point opens
+  as raw Markdown, switching rows as point moves within the table); with
+  prefix argument ARG (`C-u e'), reveal the entire table instead.
+Moving point outside the table automatically restores the widget."
+  (interactive "P")
   (unless markdown-table-widget-mode
     (user-error "Markdown Table Widget mode is not enabled"))
-  (let ((tbl (markdown-table-widget--table-at-pos (point))))
+  (when (timerp markdown-table-widget--change-timer)
+    (cancel-timer markdown-table-widget--change-timer)
+    (setq markdown-table-widget--change-timer nil))
+  (when markdown-table-widget--dirty-region
+    (let* ((bm (car markdown-table-widget--dirty-region))
+           (em (cdr markdown-table-widget--dirty-region))
+           (beg (and (markerp bm) (marker-buffer bm) (marker-position bm)))
+           (end (and (markerp em) (marker-buffer em) (marker-position em))))
+      (markdown-table-widget--clear-dirty-region)
+      (when (and beg end)
+        (markdown-table-widget--reconcile-region beg end t nil))))
+  (let* ((pt (point))
+         (tbl (markdown-table-widget--table-at-pos pt))
+         (default-row-p (eq markdown-table-widget-edit-scope 'row))
+         (want-row-p (if arg (not default-row-p) default-row-p)))
     (unless tbl
       (user-error "No Markdown table widget at point"))
-    (if (markdown-table-widget--table-revealed-p tbl)
-        (message "Table is already revealed for editing")
-      (markdown-table-widget--reveal-table tbl t))))
+    (cond
+     ;; Already full-table revealed.
+     ((markdown-table-widget--table-revealed-p tbl)
+      (if want-row-p
+          (let ((b (markdown-table-widget--table-bounds tbl)))
+            (setq markdown-table-widget--revealed-table nil)
+            (if b
+                (markdown-table-widget--reconcile-region (car b) (cdr b) nil)
+              (markdown-table-widget--render-buffer nil))
+            (when-let* ((new-tbl (markdown-table-widget--table-at-pos pt)))
+              (markdown-table-widget--enter-row-edit new-tbl pt nil)))
+        (message "Table is already revealed for editing")))
+     ;; Already in row-edit mode.
+     ((markdown-table-widget--table-row-edit-p tbl)
+      (if want-row-p
+          (message "Table is already in row-edit mode")
+        (markdown-table-widget--reveal-table tbl nil)))
+     ;; Rendered widget -> enter requested edit mode.
+     (want-row-p
+      (setq markdown-table-widget--suppressed-table nil)
+      (markdown-table-widget--enter-row-edit tbl pt t))
+     (t
+      (setq markdown-table-widget--suppressed-table nil)
+      (markdown-table-widget--reveal-table tbl t)))))
 
 ;;;###autoload
 (defun markdown-table-widget-toggle ()
@@ -1344,13 +1897,29 @@ Moving point outside the table automatically re-renders the widget."
     (setq markdown-table-widget--change-timer nil))
   (when markdown-table-widget--dirty-region
     (markdown-table-widget--flush-dirty-changes (current-buffer)))
-  (let ((tbl (markdown-table-widget--table-at-pos (point))))
+  (let ((tbl (markdown-table-widget--table-at-pos (point)))
+        (rop-mode (markdown-table-widget--reveal-on-point-mode)))
     (cond
-     ;; Currently rendered widget -> reveal raw source.
-     ((and tbl (not (markdown-table-widget--table-revealed-p tbl)))
+     ;; Currently rendered widget -> reveal according to edit/auto-reveal scope.
+     ((and tbl (not (markdown-table-widget--table-editing-p tbl)))
       (setq markdown-table-widget--suppressed-table nil)
-      (markdown-table-widget--reveal-table tbl t))
-     ;; Currently revealed -> re-render into widget (suppressing auto-reveal
+      (if (or (eq markdown-table-widget-edit-scope 'row)
+              (eq rop-mode 'row))
+          (markdown-table-widget--enter-row-edit tbl (point) t)
+        (markdown-table-widget--reveal-table tbl t)))
+     ;; Currently in row-edit mode -> restore widget (reconciling if edited).
+     ((and tbl (markdown-table-widget--table-row-edit-p tbl))
+      (if (markdown-table-widget--table-active-row-dirty-p tbl)
+          (let ((b (markdown-table-widget--table-bounds tbl)))
+            (markdown-table-widget--clear-row-edit-state tbl)
+            (if b
+                (markdown-table-widget--reconcile-region (car b) (cdr b) nil)
+              (markdown-table-widget--render-buffer nil)))
+        (markdown-table-widget--exit-row-edit tbl))
+      (when rop-mode
+        (setq markdown-table-widget--suppressed-table
+              (markdown-table-widget--table-at-pos (point)))))
+     ;; Currently full-revealed -> re-render into widget (suppressing auto-reveal
      ;; until point exits if `reveal-on-point' is enabled).
      (tbl
       (let ((b (markdown-table-widget--table-bounds tbl)))
@@ -1358,7 +1927,7 @@ Moving point outside the table automatically re-renders the widget."
         (if b
             (markdown-table-widget--reconcile-region (car b) (cdr b) nil)
           (markdown-table-widget--render-buffer nil))
-        (when markdown-table-widget-reveal-on-point
+        (when rop-mode
           (setq markdown-table-widget--suppressed-table
                 (markdown-table-widget--table-at-pos (point))))))
      ;; Not yet tracked (e.g. newly typed table) -> parse and render it.
@@ -1367,7 +1936,7 @@ Moving point outside the table automatically re-renders the widget."
          (markdown-table-widget-parsed-table-start parsed)
          (markdown-table-widget-parsed-table-end parsed)
          nil)
-        (when markdown-table-widget-reveal-on-point
+        (when rop-mode
           (setq markdown-table-widget--suppressed-table
                 (markdown-table-widget--table-at-pos (point))))
         t))
@@ -1393,7 +1962,8 @@ Moving point outside the table automatically re-renders the widget."
   "Display Markdown pipe tables as responsive, pixel-aligned widgets.
 Underlying buffer text is never modified.  Move point row-by-row over a
 table widget and press `e' (`markdown-table-widget-edit') to edit the
-raw Markdown source; moving point away re-renders the widget."
+raw Markdown source (or `C-u e' to toggle between full-table and
+single-row editing); moving point away re-renders the widget."
   :lighter " TblW"
   :keymap markdown-table-widget-mode-map
   :group 'markdown-table-widget

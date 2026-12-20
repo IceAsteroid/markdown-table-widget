@@ -9,7 +9,7 @@ Modeled after [org-table-widget](https://github.com/yibie/org-table-widget) by Y
 - **Pixel-Aligned Columns**: Measures cell content in actual pixels (respecting `face-remapping-alist`, `text-scale-mode`, proportional fonts, CJK, emoji, inline code, and inline overlays/SVGs) and snaps every vertical border to exact pixel coordinates via `(space :align-to (PX))`.
 - **Responsive Wrapping**: Water-filling column width allocation keeps short columns unwrapped while wrapping long descriptions at word, hyphen/slash, and CJK boundaries (with kinsoku punctuation handling). Automatically re-lays out on window resize and text scaling.
 - **Non-Destructive Overlays**: Buffer text is never modified. Tables are projected via `before-string` + per-row `display` overlays (matching `org-table-widget`), keeping raw Markdown intact for editing, version control, and export while treating each row as a single atomic cursor stop.
-- **Row-by-Row Navigation & Seamless Editing**: Move point 1-to-1 row-by-row across the widget (including the separator line, matching `org-table-widget`), pinned to the left edge of each row. Press `e` (`markdown-table-widget-edit`) on any row to reveal the raw Markdown source for standard editing; moving point out of the table re-renders it automatically.
+- **Row-by-Row Navigation & Seamless Editing**: Move point 1-to-1 row-by-row across the widget (including the separator line, matching `org-table-widget`), pinned to the left edge of each row. Press `e` (`markdown-table-widget-edit`) on any row to reveal either the full table or only the current row (configurable via `markdown-table-widget-edit-scope`, with `C-u e` selecting the opposite scope), or set `markdown-table-widget-reveal-on-point` to `'row` or `'table` to auto-reveal on cursor entry. Moving point out of the table restores the widget automatically, with O(1) row switching when unmodified.
 - **Sticky Headers**: Keeps a scrolled-off table's header aligned in `header-line-format` while scrolling through tall tables, cleanly preserving and restoring any pre-existing `header-line-format`.
 - **Tree-sitter + Fallback Parser**: Uses Emacs's `markdown` tree-sitter parser (`pipe_table`) when available in `markdown-ts-mode`, with a linear-time GFM line scanner fallback for `markdown-mode` and non-tree-sitter buffers (zero regex backtracking).
 - **Composable with `markdown-ts-appear`**: Preserves cell-scoped overlays and text properties (inline delimiter hiding, math SVG previews, links), while optionally fontifying inline Markdown inside unfontified `markdown-ts-mode` table cells using `markdown-inline`.
@@ -45,7 +45,7 @@ Modeled after [org-table-widget](https://github.com/yibie/org-table-widget) by Y
 
 ### Composing with `markdown-ts-appear`
 
-`markdown-ts-appear` includes its own wrapped table view based on character-column (`string-width`) alignment, which works best when table faces use a strict 1:2 monospaced CJK/Latin font. If you prefer **pixel-accurate alignment** (for `variable-pitch-mode`/proportional fonts, arbitrary CJK fonts, emoji, mixed inline faces, or inline math SVGs) as well as **sticky headers** and `org-table-widget`-style `e`-to-edit row navigation, disable `markdown-ts-appear`'s table rendering so `markdown-table-widget` handles tables while `markdown-ts-appear` continues handling inline markup, headings, callouts, math, and diagrams:
+`markdown-ts-appear` includes its own wrapped table view based on character-column (`string-width`) alignment, which works best when table faces use a strict 1:2 monospaced CJK/Latin font. If you prefer **pixel-accurate alignment** (for `variable-pitch-mode`/proportional fonts, arbitrary CJK fonts, emoji, mixed inline faces, or inline math SVGs) as well as **sticky headers** and `org-table-widget`-style `e`-to-edit row navigation, the recommended setup is to disable `markdown-ts-appear`'s table rendering so `markdown-table-widget` handles tables while `markdown-ts-appear` continues handling inline markup, headings, callouts, math, and diagrams:
 
 ```elisp
 (setq markdown-ts-appear-table-style 'raw)
@@ -53,13 +53,25 @@ Modeled after [org-table-widget](https://github.com/yibie/org-table-widget) by Y
 (add-hook 'markdown-ts-mode-hook #'markdown-table-widget-mode)
 ```
 
+If you also want live single-row editing (where only the row under point opens as raw Markdown while surrounding rows and sticky headers stay rendered, with O(1) row switching when unmodified), enable `markdown-table-widget`'s native row-level reveal instead of running two table renderers:
+
+```elisp
+;; Press `e' for live single-row editing (`C-u e' for full table):
+(setq markdown-table-widget-edit-scope 'row)
+;; Or auto-reveal only the active row whenever point enters a table:
+;; (setq markdown-table-widget-reveal-on-point 'row)
+```
+
+> **Optional two-tier layering**: If you omit `(setq markdown-ts-appear-table-style 'raw)` so `markdown-ts-appear` formats revealed tables underneath `markdown-table-widget`'s outer widget, note three caveats: (1) both packages perform layout work on very large tables, (2) some `markdown-ts-appear` table styles can introduce boundary `before-string`/`after-string` overlap when layered, and (3) `markdown-table-widget` stays on top via `markdown-table-widget-overlay-priority` (default `60`; adjust if needed while keeping it above decoration overlays and below `isearch`'s `1000`).
+
 ## Usage & Keybindings
 
 When point is on any rendered table row:
 
 | Key | Command | Description |
 | --- | --- | --- |
-| `e` | `markdown-table-widget-edit` | Reveal the raw Markdown table source for editing; moving point out re-renders the widget. |
+| `e` | `markdown-table-widget-edit` | Reveal raw Markdown source according to `markdown-table-widget-edit-scope` (`'table` reveals the full table; `'row` opens only the row under point as you move through the table). Moving point out restores the widget. |
+| `C-u e` | `markdown-table-widget-edit` | Reveal with the opposite scope (`'row` when `markdown-table-widget-edit-scope` is `'table`, or full `'table` when it is `'row`). |
 
 Additional interactive commands:
 
@@ -81,7 +93,9 @@ Run `M-x customize-group RET markdown-table-widget RET` to configure:
 | `markdown-table-widget-max-width-fraction` | `1.0` | Fraction of window body width available to each table. |
 | `markdown-table-widget-cell-padding` | `1` | Horizontal padding (in space widths) on each side of a cell. |
 | `markdown-table-widget-relayout-delay` | `0.15` | Idle seconds before re-laying out after resize (`<= 0` for immediate). |
-| `markdown-table-widget-reveal-on-point` | `nil` | Auto-reveal raw source whenever point enters a table. |
+| `markdown-table-widget-edit-scope` | `'table` | Default scope revealed by `e`: `'table` (full table) or `'row` (current row only; `C-u e` selects the opposite). |
+| `markdown-table-widget-reveal-on-point` | `nil` | Auto-reveal mode on point entry: `nil`, `'row` (active row only), or `'table` (`t` accepted as an alias for `'table`). |
+| `markdown-table-widget-overlay-priority` | `60` | Priority for widget overlays (keep above typical decoration overlays and below `isearch`'s `1000`). |
 | `markdown-table-widget-sticky-header` | `t` | Show scrolled-off table headers in `header-line-format`. |
 | `markdown-table-widget-unescape-pipes` | `t` | Display GFM escaped pipes (`\|`) as literal `\|` in widgets. |
 | `markdown-table-widget-render-br` | `t` | Break GFM `<br>` / `<br/>` / `<br />` tags outside code spans into multi-line cells. |
